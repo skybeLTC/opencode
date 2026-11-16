@@ -5,6 +5,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { Agent } from "../../src/agent/agent"
+import { Auth } from "@/auth"
+import { Provider } from "@/provider/provider"
 import { BackgroundJob } from "@/background/job"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Config } from "@/config/config"
@@ -38,6 +40,8 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
   LayerNode.compile(
     LayerNode.group([
       Agent.node,
+      Auth.node,
+      Provider.node,
       BackgroundJob.node,
       EventV2Bridge.node,
       Config.node,
@@ -1097,5 +1101,148 @@ describe("tool.task", () => {
       expect((yield* jobs.get(child.id))?.status).toBe("cancelled")
       expect((yield* jobs.get(grandchild.id))?.status).toBe("cancelled")
     }),
+  )
+
+  it.instance(
+    "routes new tasks, pins the model on resume, and rejects an invalid Jev choice",
+    () =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed()
+        const tool = yield* TaskTool
+        let promptInput: SessionPrompt.PromptInput | undefined
+        const promptOps = stubOps({ onPrompt: (input) => (promptInput = input) })
+        const originalFetch = globalThis.fetch
+        const originalAuthContent = process.env.OPENCODE_AUTH_CONTENT
+        let calls = 0
+        let selection = "openai-llm/router-test-model:high"
+
+        process.env.OPENCODE_AUTH_CONTENT = JSON.stringify({
+          "decision-llm": { type: "api", key: "synthetic-test-key" },
+          "openai-llm": { type: "api", key: "synthetic-test-key" },
+        })
+
+
+        try {
+          const def = yield* tool.init()
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], options?: Parameters<typeof fetch>[1]): Promise<Response> => {
+          calls++
+          expect(String(url)).toBe("https://router-test.invalid/v1/systemone")
+          expect(options?.method).toBe("POST")
+          expect(new Headers(options?.headers).get("Authorization")).toBe("Bearer synthetic-test-key")
+          const body = JSON.parse(String(options?.body))
+          expect(body.model).toBe("jev-latest")
+          expect(body.state.subagent_role).toBe("general")
+          expect(Object.keys(body.questions.model_route.criteria)).toContain("openai-llm/router-test-model:high")
+          return new Response(JSON.stringify({
+            answers: { model_route: { type: "choice", choice: selection } },
+          }), { status: 200, headers: { "Content-Type": "application/json" } })
+        }) as typeof fetch
+          const run = (taskId?: string) => def.execute(
+          {
+            description: "inspect synthetic source",
+            prompt: "Read a synthetic module without changing files",
+            subagent_type: "general",
+            ...(taskId ? { task_id: taskId } : {}),
+          },
+          {
+            sessionID: chat.id,
+            messageID: assistant.id,
+            agent: "build",
+            abort: new AbortController().signal,
+            extra: { promptOps },
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          },
+        )
+
+          const first = yield* run()
+          expect(calls).toBe(1)
+          expect(first.metadata.routerBackend).toBe("jev")
+          expect(first.metadata.variant).toBe("high")
+          expect(promptInput?.model).toEqual({
+            providerID: ProviderV2.ID.make("openai-llm"),
+            modelID: ModelV2.ID.make("router-test-model"),
+          })
+          expect(promptInput?.variant).toBe("high")
+          const child = (yield* sessions.children(chat.id))[0]
+          expect(child?.id).toBe(first.metadata.sessionId)
+          expect(child?.model).toMatchObject({
+            providerID: "openai-llm",
+            id: "router-test-model",
+            variant: "high",
+          })
+
+          yield* run(child!.id)
+          expect(calls).toBe(1)
+          expect(promptInput?.variant).toBe("high")
+          expect((yield* sessions.children(chat.id))).toHaveLength(1)
+
+          selection = "openai-llm/unapproved-model:high"
+          const failed = yield* run().pipe(Effect.exit)
+          expect(Exit.isFailure(failed)).toBe(true)
+          expect(calls).toBe(2)
+          expect((yield* sessions.children(chat.id))).toHaveLength(1)
+
+          // A matching parent/role alone must not authorize a disallowed resume model.
+          const disallowed = yield* sessions.create({
+            parentID: chat.id,
+            agent: "general",
+            model: {
+              providerID: ProviderV2.ID.make("openai-llm"),
+              id: ModelV2.ID.make("unapproved-model"),
+              variant: "high",
+            },
+          })
+          const rejected = yield* run(disallowed.id).pipe(Effect.exit)
+          expect(Exit.isFailure(rejected)).toBe(true)
+          expect(calls).toBe(2)
+        } finally {
+          globalThis.fetch = originalFetch
+          if (originalAuthContent === undefined) delete process.env.OPENCODE_AUTH_CONTENT
+          else process.env.OPENCODE_AUTH_CONTENT = originalAuthContent
+        }
+      }),
+    {
+      config: {
+        provider: {
+          "decision-llm": {
+            name: "Synthetic Jev provider",
+            npm: "@ai-sdk/openai-compatible",
+            options: { baseURL: "https://router-test.invalid/v1" },
+            models: {
+              "jev-latest": {
+                name: "Synthetic Jev Decision Model",
+                tool_call: false,
+                modalities: { input: ["text"], output: ["text"] },
+                limit: { context: 32768, output: 1024 },
+              },
+            },
+          },
+          "openai-llm": {
+            name: "Synthetic router test provider",
+            npm: "@ai-sdk/openai-compatible",
+            models: {
+              "router-test-model": {
+                name: "Synthetic router test model",
+                tool_call: true,
+                modalities: { input: ["text"], output: ["text"] },
+                limit: { context: 16384, output: 1024 },
+                variants: { high: {} },
+              },
+            },
+          },
+        },
+        experimental: {
+          task_model_router: {
+            backend: "jev",
+            model: "decision-llm/jev-latest",
+            allow: ["openai-llm/router-test-model:high"],
+            exclude: [],
+          },
+        },
+      },
+    },
   )
 })

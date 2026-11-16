@@ -10,6 +10,12 @@ import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
+import { Provider } from "@/provider/provider"
+import { Auth } from "@/auth"
+import { candidatesFor, loadModelMetadata, routeTask } from "./task-model-router"
+import { InstanceState } from "@/effect/instance-state"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { Effect, Exit, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -84,6 +90,19 @@ export const TaskTool = Tool.define(
     const agent = yield* Agent.Service
     const background = yield* BackgroundJob.Service
     const config = yield* Config.Service
+    const provider = yield* Provider.Service
+    const auth = yield* Auth.Service
+    const routerCandidates = yield* InstanceState.make(
+      Effect.fnUntraced(function* () {
+        const router = (yield* config.get()).experimental?.task_model_router
+        if (!router) return []
+        const metadata = yield* Effect.tryPromise({
+          try: () => loadModelMetadata(router.metadata_file),
+          catch: () => new Error("Unable to read or validate task router metadata_file"),
+        }).pipe(Effect.orDie)
+        return candidatesFor(yield* provider.list(), router, metadata)
+      }),
+    )
     const sessions = yield* Session.Service
     const scope = yield* Scope.Scope
     const flags = yield* RuntimeFlags.Service
@@ -153,12 +172,66 @@ export const TaskTool = Tool.define(
           action: "deny" as const,
         })) ?? []),
       ]
+      const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.orDie,
+      )
+      if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
+      const variant = msg.info.variant
+      const router = cfg.experimental?.task_model_router
+      const routed = !!router && ["general", "explore", "scout", "review", "critic"].includes(next.name)
+      if (routed && params.task_id && !session) {
+        return yield* Effect.fail(new Error(`Routed task_id does not exist: ${params.task_id}`))
+      }
+      let model = next.model ?? { modelID: msg.info.modelID, providerID: msg.info.providerID }
+      let selectedVariant: string | undefined
+      if (routed && router) {
+        // Screen the current configuration even if cached metadata is older.
+        const allowedIDs = new Set(candidatesFor(yield* provider.list(), router).map((item) => item.id))
+        const candidates = (yield* InstanceState.get(routerCandidates))
+          .filter((item) => allowedIDs.has(item.id))
+        if (session) {
+          if (session.parentID !== ctx.sessionID || session.agent !== next.name || !session.model) {
+            return yield* Effect.fail(new Error(`Invalid routed task resume: ${params.task_id}`))
+          }
+          model = {
+            providerID: ProviderV2.ID.make(session.model.providerID),
+            modelID: ModelV2.ID.make(session.model.id),
+          }
+          selectedVariant = session.model.variant
+          const resumedID = `${session.model.providerID}/${session.model.id}:${selectedVariant ?? "default"}`
+          if (!allowedIDs.has(resumedID)) {
+            return yield* Effect.fail(new Error(`Routed task model is no longer allowed: ${params.task_id}`))
+          }
+          yield* provider.getModel(model.providerID, model.modelID)
+        } else {
+          const selected = yield* routeTask({
+            config: router,
+            role: next.name,
+            description: params.description,
+            task: params.prompt,
+            candidates,
+          }).pipe(
+            Effect.provideService(Provider.Service, provider),
+            Effect.provideService(Auth.Service, auth),
+          )
+          model = {
+            providerID: ProviderV2.ID.make(selected.providerID),
+            modelID: ModelV2.ID.make(selected.modelID),
+          }
+          selectedVariant = selected.variant
+        }
+      }
+
       const nextSession =
         session ??
         (yield* sessions.create({
           parentID: ctx.sessionID,
           title: params.description + ` (@${next.name} subagent)`,
           agent: next.name,
+          ...(routed ? {
+            model: { providerID: model.providerID, id: model.modelID, variant: selectedVariant ?? "default" },
+          } : {}),
           permission: [
             ...childPermission,
             ...childToolDenies.filter(
@@ -170,22 +243,11 @@ export const TaskTool = Tool.define(
             ),
           ],
         }))
-
-      const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
-        Effect.provideService(Database.Service, database),
-        Effect.orDie,
-      )
-      if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
-      const variant = msg.info.variant
-
-      const model = next.model ?? {
-        modelID: msg.info.modelID,
-        providerID: msg.info.providerID,
-      }
       const metadata = {
         parentSessionId: ctx.sessionID,
         sessionId: nextSession.id,
         model,
+        ...(routed ? { variant: selectedVariant, routerBackend: router?.backend } : {}),
         ...(runInBackground ? { background: true } : {}),
       }
 
@@ -206,7 +268,7 @@ export const TaskTool = Tool.define(
             modelID: model.modelID,
             providerID: model.providerID,
           },
-          variant: next.model ? undefined : variant,
+          variant: routed ? selectedVariant : next.model ? undefined : variant,
           agent: next.name,
           parts,
         })
@@ -358,14 +420,18 @@ export const TaskTool = Tool.define(
       )
     })
 
-    return {
-      description: flags.experimentalBackgroundSubagents
-        ? [DESCRIPTION, BACKGROUND_DESCRIPTION].join("\n\n")
-        : DESCRIPTION,
-      parameters: Parameters,
-      jsonSchema: flags.experimentalBackgroundSubagents ? undefined : ToolJsonSchema.fromSchema(BaseParameters),
-      execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
-        run(params, ctx).pipe(Effect.orDie),
-    }
+    return () => Effect.gen(function* () {
+      // Build this workspace's candidates when its Task tool is initialized.
+      yield* InstanceState.get(routerCandidates)
+      return {
+        description: flags.experimentalBackgroundSubagents
+          ? [DESCRIPTION, BACKGROUND_DESCRIPTION].join("\n\n")
+          : DESCRIPTION,
+        parameters: Parameters,
+        jsonSchema: flags.experimentalBackgroundSubagents ? undefined : ToolJsonSchema.fromSchema(BaseParameters),
+        execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
+          run(params, ctx).pipe(Effect.orDie),
+      }
+    })
   }),
 )
