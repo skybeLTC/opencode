@@ -3,7 +3,8 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import * as fs from "fs/promises"
 import os from "os"
 import path from "path"
-import { Effect, Context, Layer } from "effect"
+import { Effect, Context, Layer, Option } from "effect"
+import { TaskRouterCatalog } from "@/tool/task-router-catalog"
 import type * as PlatformError from "effect/PlatformError"
 import type * as Scope from "effect/Scope"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -190,6 +191,13 @@ export function provideTmpdirInstance<A, E, R>(
   }).pipe(Effect.provide(testInstanceStoreLayer))
 }
 
+// These fixtures deliberately replace the production bootstrap. Router cases
+// opt into catalog initialization via the same service, before test execution.
+const initRouterFixture = Effect.gen(function* () {
+  const catalog = yield* Effect.serviceOption(TaskRouterCatalog.Service)
+  if (Option.isSome(catalog)) yield* catalog.value.init()
+})
+
 export class TestInstance extends Context.Service<TestInstance, { readonly directory: string }>()("@test/Instance") {}
 
 export const requireInstance = Effect.gen(function* () {
@@ -207,7 +215,7 @@ export const withTmpdirInstance =
   <A, E, R>(self: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped(options)
-      return yield* self.pipe(Effect.provideService(TestInstance, { directory }), provideInstanceEffect(directory))
+      return yield* initRouterFixture.pipe(Effect.andThen(self), Effect.provideService(TestInstance, { directory }), provideInstanceEffect(directory))
     }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(AppNodeBuilder.build(CrossSpawnSpawner.node)))
 
 export function provideTmpdirServer<A, E, R>(

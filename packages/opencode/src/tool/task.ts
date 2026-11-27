@@ -4,6 +4,7 @@ import { ToolJsonSchema } from "./json-schema"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { BackgroundJob } from "@/background/job"
 import { Session } from "@/session/session"
+import { TaskAdmission } from "@/session/task-admission"
 import { SessionID, MessageID } from "../session/schema"
 import { MessageV2 } from "../session/message-v2"
 import { Agent } from "../agent/agent"
@@ -12,7 +13,9 @@ import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
 import { Provider } from "@/provider/provider"
 import { Auth } from "@/auth"
-import { candidatesFor, loadModelMetadata, routeTask } from "./task-model-router"
+import { candidatesFor, routeTask } from "./task-model-router"
+import { TaskRouterCatalog } from "./task-router-catalog"
+import * as TaskRouterRuntime from "./task-model-router-runtime"
 import { InstanceState } from "@/effect/instance-state"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -22,7 +25,8 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
 
 export interface TaskPromptOps {
-  cancel(sessionID: SessionID): Effect.Effect<void>
+  /** Synthetic adapters without a SessionPrompt runner may own an explicit teardown. */
+  cancel?(sessionID: SessionID): Effect.Effect<void>
   resolvePromptParts(template: string): Effect.Effect<SessionPrompt.PromptInput["parts"]>
   prompt(input: SessionPrompt.PromptInput): Effect.Effect<SessionV1.WithParts>
 }
@@ -92,26 +96,20 @@ export const TaskTool = Tool.define(
     const config = yield* Config.Service
     const provider = yield* Provider.Service
     const auth = yield* Auth.Service
-    const routerCandidates = yield* InstanceState.make(
-      Effect.fnUntraced(function* () {
-        const router = (yield* config.get()).experimental?.task_model_router
-        if (!router) return []
-        const metadata = yield* Effect.tryPromise({
-          try: () => loadModelMetadata(router.metadata_file),
-          catch: () => new Error("Unable to read or validate task router metadata_file"),
-        }).pipe(Effect.orDie)
-        return candidatesFor(yield* provider.list(), router, metadata)
-      }),
-    )
     const sessions = yield* Session.Service
     const scope = yield* Scope.Scope
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const routerCatalog = yield* TaskRouterCatalog.Service
 
     const run = Effect.fn("TaskTool.execute")(function* (
       params: Schema.Schema.Type<typeof Parameters>,
       ctx: Tool.Context,
     ) {
+      const activeRun = yield* TaskAdmission.Current
+      const parentAdmission = activeRun?.sessionID === ctx.sessionID ? activeRun : undefined
+      if (ctx.abort.aborted) return yield* Effect.interrupt
+      if (parentAdmission) yield* parentAdmission.check
       const cfg = yield* config.get()
       const runInBackground = params.background === true
       if (runInBackground && !flags.experimentalBackgroundSubagents) {
@@ -179,18 +177,37 @@ export const TaskTool = Tool.define(
       if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
       const variant = msg.info.variant
       const router = cfg.experimental?.task_model_router
-      const routed = !!router && ["general", "explore", "scout", "review", "critic"].includes(next.name)
-      if (routed && params.task_id && !session) {
-        return yield* Effect.fail(new Error(`Routed task_id does not exist: ${params.task_id}`))
+      const eligibleRole = ["general", "explore", "scout", "review", "critic"].includes(next.name)
+      const generation = yield* InstanceState.generation
+      const enabled = TaskRouterRuntime.status(generation, router).enabled
+      const markedRouted = eligibleRole && session?.metadata?.task_model_router === true
+      // R8.23 persisted the chosen model but not a router marker. Existing
+      // unmarked sessions stay pinned regardless of the current router switch.
+      const routed = eligibleRole && (markedRouted || (!session && !!router && enabled))
+      if (markedRouted && !router) {
+        return yield* Effect.fail(new Error("Cannot resume routed task: router configuration is missing"))
+      }
+      if (params.task_id && !session && routed) {
+        return yield* Effect.fail(new Error(`Task_id does not exist: ${params.task_id}`))
       }
       let model = next.model ?? { modelID: msg.info.modelID, providerID: msg.info.providerID }
       let selectedVariant: string | undefined
+      let routedBackend = router?.backend
+      if (session?.model && !routed && eligibleRole) {
+        if (session.parentID !== ctx.sessionID || session.agent !== next.name) {
+          return yield* Effect.fail(new Error(`Invalid pinned task resume: ${params.task_id}`))
+        }
+        model = {
+          providerID: ProviderV2.ID.make(session.model.providerID),
+          modelID: ModelV2.ID.make(session.model.id),
+        }
+        selectedVariant = session.model.variant
+        yield* provider.getModel(model.providerID, model.modelID)
+      }
       if (routed && router) {
-        // Screen the current configuration even if cached metadata is older.
-        const allowedIDs = new Set(candidatesFor(yield* provider.list(), router).map((item) => item.id))
-        const candidates = (yield* InstanceState.get(routerCandidates))
-          .filter((item) => allowedIDs.has(item.id))
         if (session) {
+          const inventory = yield* provider.list()
+          const allowedIDs = new Set(candidatesFor(inventory, router).map((item) => item.id))
           if (session.parentID !== ctx.sessionID || session.agent !== next.name || !session.model) {
             return yield* Effect.fail(new Error(`Invalid routed task resume: ${params.task_id}`))
           }
@@ -205,12 +222,15 @@ export const TaskTool = Tool.define(
           }
           yield* provider.getModel(model.providerID, model.modelID)
         } else {
+          const catalog = yield* routerCatalog.current()
+          if (catalog.status !== "ready" || !catalog.eligible.length)
+            return yield* Effect.fail(new Error(TaskRouterCatalog.report(catalog) || "Task Router is not initialized"))
           const selected = yield* routeTask({
-            config: router,
+            config: catalog.snapshot.config,
             role: next.name,
             description: params.description,
             task: params.prompt,
-            candidates,
+            candidates: catalog.eligible,
           }).pipe(
             Effect.provideService(Provider.Service, provider),
             Effect.provideService(Auth.Service, auth),
@@ -220,6 +240,7 @@ export const TaskTool = Tool.define(
             modelID: ModelV2.ID.make(selected.modelID),
           }
           selectedVariant = selected.variant
+          routedBackend = catalog.snapshot.config.backend
         }
       }
 
@@ -231,6 +252,7 @@ export const TaskTool = Tool.define(
           agent: next.name,
           ...(routed ? {
             model: { providerID: model.providerID, id: model.modelID, variant: selectedVariant ?? "default" },
+            metadata: { task_model_router: true },
           } : {}),
           permission: [
             ...childPermission,
@@ -247,7 +269,7 @@ export const TaskTool = Tool.define(
         parentSessionId: ctx.sessionID,
         sessionId: nextSession.id,
         model,
-        ...(routed ? { variant: selectedVariant, routerBackend: router?.backend } : {}),
+        ...(routed ? { variant: selectedVariant, routerBackend: routedBackend } : {}),
         ...(runInBackground ? { background: true } : {}),
       }
 
@@ -258,6 +280,10 @@ export const TaskTool = Tool.define(
 
       const ops = ctx.extra?.promptOps as TaskPromptOps
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
+      if (nextSession.id === ctx.sessionID || parentAdmission?.ancestors.has(nextSession.id)) {
+        return yield* Effect.fail(new Error("Task cannot submit work to its own or an ancestor session"))
+      }
+      const submission = yield* TaskAdmission.submission(nextSession.id, parentAdmission)
 
       const runTask = Effect.fn("TaskTool.runTask")(function* () {
         const parts = yield* ops.resolvePromptParts(params.prompt)
@@ -268,10 +294,10 @@ export const TaskTool = Tool.define(
             modelID: model.modelID,
             providerID: model.providerID,
           },
-          variant: routed ? selectedVariant : next.model ? undefined : variant,
+          variant: routed || (session?.model && eligibleRole) ? selectedVariant : next.model ? undefined : variant,
           agent: next.name,
           parts,
-        })
+        }).pipe(Effect.provideService(TaskAdmission.OwnedPrompt, submission))
         if (result.info.role === "assistant" && result.info.error) {
           const message =
             "message" in result.info.error.data && typeof result.info.error.data.message === "string"
@@ -326,7 +352,28 @@ export const TaskTool = Tool.define(
         )
       })
 
-      if (yield* background.extend({ id: nextSession.id, run: runTask() })) {
+      let abortRequested = false
+      let registration: BackgroundJob.Registration | undefined
+      const stopRunner = yield* Effect.cached(Effect.exit(TaskAdmission.allAttempted([
+        submission.stop, Effect.suspend(() => ops.cancel?.(nextSession.id) ?? Effect.void),
+      ])).pipe(Effect.uninterruptible))
+      const work = {
+        run: runTask(),
+        onRegistered: (accepted: BackgroundJob.Registration) => {
+          registration = accepted
+          submission.register(accepted)
+        },
+        onCleanup: (terminal: BackgroundJob.Info) => terminal.status === "cancelled" || abortRequested
+          ? stopRunner.pipe(Effect.flatMap((exit) => exit))
+          : Effect.void,
+      }
+      const observe = () => registration ? submission.observe(registration).pipe(
+        Effect.forkIn(scope, { startImmediately: true }), Effect.asVoid,
+      ) : Effect.void
+      // Publish the cleanup observer before releasing the admission lease,
+      // including interruption after Core has accepted the registration.
+      const extend = background.extend({ id: nextSession.id, ...work }).pipe(Effect.ensuring(Effect.suspend(observe)))
+      if (yield* (parentAdmission ? parentAdmission.admit(extend) : extend)) {
         return {
           title: params.description,
           metadata: {
@@ -343,7 +390,9 @@ export const TaskTool = Tool.define(
         }
       }
 
-      const info = yield* background.start({
+      // A soft abort still lets the runner return its result. Explicit job
+      // cancellation joins the same teardown (and can observe its failure).
+      const start = background.start({
         id: nextSession.id,
         type: id,
         title: params.description,
@@ -355,8 +404,16 @@ export const TaskTool = Tool.define(
           }),
           notify(nextSession.id),
         ]),
-        run: runTask().pipe(Effect.onInterrupt(() => ops.cancel(nextSession.id))),
-      })
+        ...work,
+      }).pipe(Effect.ensuring(Effect.suspend(observe)))
+      const admitStart = parentAdmission ? parentAdmission.admit(start) : start
+      const info = yield* admitStart.pipe(
+        Effect.catchTag("BackgroundJob.JobCleanupUnavailableError", (error) => {
+          if (error.state !== "pending") return Effect.fail(error)
+          // Join outside start's generation admission lease, then recheck admission once.
+          return background.wait({ id: nextSession.id, terminalCleanup: true }).pipe(Effect.andThen(admitStart))
+        }),
+      )
 
       function backgroundResult() {
         return {
@@ -381,15 +438,17 @@ export const TaskTool = Tool.define(
       }
 
       const runCancel = yield* EffectBridge.make()
-      const cancel = ops.cancel(nextSession.id)
 
       function onAbort() {
-        runCancel.fork(cancel)
+        if (!registration || abortRequested) return
+        abortRequested = true
+        runCancel.fork(stopRunner)
       }
 
       return yield* Effect.acquireUseRelease(
         Effect.sync(() => {
           ctx.abort.addEventListener("abort", onAbort)
+          if (ctx.abort.aborted) onAbort()
         }),
         () =>
           Effect.gen(function* () {
@@ -408,8 +467,7 @@ export const TaskTool = Tool.define(
           }),
         (_, exit) =>
           Effect.gen(function* () {
-            if (Exit.hasInterrupts(exit))
-              yield* Effect.all([cancel, background.cancel(nextSession.id)], { discard: true })
+            if (Exit.hasInterrupts(exit) && registration) yield* registration.cancel
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {
@@ -420,18 +478,14 @@ export const TaskTool = Tool.define(
       )
     })
 
-    return () => Effect.gen(function* () {
-      // Build this workspace's candidates when its Task tool is initialized.
-      yield* InstanceState.get(routerCandidates)
-      return {
-        description: flags.experimentalBackgroundSubagents
-          ? [DESCRIPTION, BACKGROUND_DESCRIPTION].join("\n\n")
-          : DESCRIPTION,
-        parameters: Parameters,
-        jsonSchema: flags.experimentalBackgroundSubagents ? undefined : ToolJsonSchema.fromSchema(BaseParameters),
-        execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
-          run(params, ctx).pipe(Effect.orDie),
-      }
-    })
+    return {
+      description: flags.experimentalBackgroundSubagents
+        ? [DESCRIPTION, BACKGROUND_DESCRIPTION].join("\n\n")
+        : DESCRIPTION,
+      parameters: Parameters,
+      jsonSchema: flags.experimentalBackgroundSubagents ? undefined : ToolJsonSchema.fromSchema(BaseParameters),
+      execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
+        run(params, ctx).pipe(Effect.orDie),
+    }
   }),
 )

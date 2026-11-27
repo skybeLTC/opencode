@@ -9,6 +9,101 @@ const waitForState = <A, E>(runner: Runner.Runner<A, E>, tag: Runner.State<A, E>
   }).pipe(Effect.timeout("1 second"))
 
 describe("Runner", () => {
+  it.live("an exact owner can retract pending work without stopping the shell or owning a merged waiter", Effect.gen(function* () {
+    const scope = yield* Scope.Scope
+    const runner = Runner.make<string>(scope, { onInterrupt: Effect.succeed("cancelled") })
+    const shellRelease = yield* Deferred.make<void>()
+    const shell = yield* Effect.forkChild(runner.startShell(Deferred.await(shellRelease).pipe(Effect.as("shell finished"))))
+    yield* waitForState(runner, "Shell")
+    const owner = Runner.control()
+    const joiner = Runner.control()
+    let started = 0
+    const work = Effect.sync(() => { started++; return "unexpected work" })
+    const pending = yield* Effect.forkChild(runner.ensureRunning(work, owner))
+    yield* waitForState(runner, "ShellThenRun")
+    // Start the waiter's state transition before cancelling its unowned control.
+    const waiting = yield* Effect.forkChild(runner.ensureRunning(work, joiner), { startImmediately: true })
+    yield* joiner.stop
+    expect(runner.state._tag).toBe("ShellThenRun")
+    yield* owner.stop
+    expect(runner.state._tag).toBe("Shell")
+    expect(yield* Fiber.join(pending)).toBe("cancelled")
+    expect(yield* Fiber.join(waiting)).toBe("cancelled")
+    yield* Deferred.succeed(shellRelease, undefined)
+    expect(yield* Fiber.join(shell)).toBe("shell finished")
+    expect(started).toBe(0)
+  }))
+
+  it.live("keeps the exact pending identity when starting and does not affect replacements", Effect.gen(function* () {
+    const scope = yield* Scope.Scope
+    const runner = Runner.make<string>(scope, { onInterrupt: Effect.succeed("cancelled") })
+    const release = yield* Deferred.make<void>()
+    const shell = yield* Effect.forkChild(runner.startShell(Deferred.await(release).pipe(Effect.as("shell"))))
+    yield* waitForState(runner, "Shell")
+    const owner = Runner.control()
+    const first = yield* Effect.forkChild(runner.ensureRunning(Effect.never, owner))
+    yield* waitForState(runner, "ShellThenRun")
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(shell)
+    yield* waitForState(runner, "Running")
+    yield* owner.stop
+    expect(yield* Fiber.join(first)).toBe("cancelled")
+    const replacement = yield* Deferred.make<void>()
+    const next = yield* Effect.forkChild(runner.ensureRunning(Deferred.await(replacement).pipe(Effect.as("second"))))
+    yield* waitForState(runner, "Running")
+    yield* owner.stop
+    expect(runner.state._tag).toBe("Running")
+    yield* Deferred.succeed(replacement, undefined)
+    expect(yield* Fiber.join(next)).toBe("second")
+  }))
+
+  it.live("seals an early stop so the delayed submission cannot start", Effect.gen(function* () {
+    const scope = yield* Scope.Scope
+    const runner = Runner.make<string>(scope, { onInterrupt: Effect.succeed("cancelled") })
+    const owner = Runner.control()
+    yield* owner.stop
+    expect(yield* runner.ensureRunning(Effect.die("closed submission started"), owner)).toBe("cancelled")
+    expect(runner.state._tag).toBe("Idle")
+  }))
+
+  it.live("an exact owner waits for an already claimed public stop to finish", Effect.gen(function* () {
+    const scope = yield* Scope.Scope
+    const runner = Runner.make<string>(scope, { onInterrupt: Effect.succeed("cancelled") })
+    const owner = Runner.control()
+    const started = yield* Deferred.make<void>()
+    const cleanupStarted = yield* Deferred.make<void>()
+    const releaseCleanup = yield* Deferred.make<void>()
+    const execution = yield* Effect.forkChild(runner.ensureRunning(
+      Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.ensuring(Deferred.succeed(cleanupStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseCleanup)),
+        )),
+      ),
+      owner,
+    ))
+    const returnedBeforeCleanup = yield* Effect.gen(function* () {
+      yield* Deferred.await(started).pipe(Effect.timeout("1 second"))
+      yield* waitForState(runner, "Running")
+      const publicStop = yield* Effect.forkChild(runner.cancel)
+      yield* Deferred.await(cleanupStarted).pipe(Effect.timeout("1 second"))
+      const exactStop = yield* Effect.forkChild(owner.stop, { startImmediately: true })
+      expect(owner.stopped).toBe(true)
+      // The finalizer is held by a latch, not inferred from a delay. Bound only
+      // the observation of premature completion, without interrupting the stop.
+      const early = yield* Fiber.await(exactStop).pipe(
+        Effect.as(true),
+        Effect.timeoutOrElse({ duration: "1 second", orElse: () => Effect.succeed(false) }),
+      )
+      yield* Deferred.succeed(releaseCleanup, undefined)
+      yield* Fiber.join(publicStop).pipe(Effect.timeout("1 second"))
+      yield* Fiber.join(exactStop).pipe(Effect.timeout("1 second"))
+      return early
+    }).pipe(Effect.ensuring(Deferred.succeed(releaseCleanup, undefined).pipe(Effect.asVoid)))
+    expect(yield* Fiber.join(execution).pipe(Effect.timeout("1 second"))).toBe("cancelled")
+    expect(returnedBeforeCleanup).toBe(false)
+  }))
+
   // --- ensureRunning semantics ---
 
   it.live(

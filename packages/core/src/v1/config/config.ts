@@ -177,11 +177,14 @@ export const Info = Schema.Struct({
         description: "Tools that should only be available to primary agents.",
       }),
       task_model_router: Schema.optional(Schema.Struct({
+        enabled: Schema.optional(Schema.Boolean).annotate({ description: "Enable task model routing (default: true)" }),
         backend: Schema.Literals(["jev", "chat"]),
         model: Schema.String,
         allow: Schema.mutable(Schema.Array(Schema.String)),
         exclude: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
-        metadata_file: Schema.optional(Schema.String),
+        metadata_file: Schema.String,
+        minimum_quality_model: Schema.String,
+        quality_dimensions: Schema.mutable(Schema.Array(Schema.Literals(["overall", "coding", "repository", "reasoning", "agentic"]))),
       })),
       continue_loop_on_deny: Schema.optional(Schema.Boolean).annotate({
         description: "Continue the agent loop when a tool call is denied",

@@ -865,6 +865,167 @@
         ]
       }
     },
+    "/experimental/task-router": {
+      "get": {
+        "tags": ["experimental"],
+        "operationId": "experimental.taskRouter.status",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task model router runtime state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "configured": {
+                      "type": "boolean"
+                    },
+                    "defaultEnabled": {
+                      "type": "boolean"
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "overridden": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": ["configured", "defaultEnabled", "enabled", "overridden"],
+                  "additionalProperties": false,
+                  "description": "Task model router runtime state"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Get the task model router runtime state",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.taskRouter.status({\n  ...\n})"
+          }
+        ]
+      },
+      "post": {
+        "tags": ["experimental"],
+        "operationId": "experimental.taskRouter.toggle",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task model router runtime state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "configured": {
+                      "type": "boolean"
+                    },
+                    "defaultEnabled": {
+                      "type": "boolean"
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "overridden": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": ["configured", "defaultEnabled", "enabled", "overridden"],
+                  "additionalProperties": false,
+                  "description": "Task model router runtime state"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "summary": "Override the task model router for future new tasks",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": ["enabled"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.taskRouter.toggle({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/experimental/console": {
       "get": {
         "tags": ["experimental"],
@@ -21602,6 +21763,9 @@
               "task_model_router": {
                 "type": "object",
                 "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
                   "backend": {
                     "type": "string",
                     "enum": ["jev", "chat"]
@@ -21623,9 +21787,26 @@
                   },
                   "metadata_file": {
                     "type": "string"
+                  },
+                  "minimum_quality_model": {
+                    "type": "string"
+                  },
+                  "quality_dimensions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": ["overall", "coding", "repository", "reasoning", "agentic"]
+                    }
                   }
                 },
-                "required": ["backend", "model", "allow"],
+                "required": [
+                  "backend",
+                  "model",
+                  "allow",
+                  "metadata_file",
+                  "minimum_quality_model",
+                  "quality_dimensions"
+                ],
                 "additionalProperties": false
               },
               "continue_loop_on_deny": {

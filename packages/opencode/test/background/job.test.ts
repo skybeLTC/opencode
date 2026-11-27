@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Deferred, Effect } from "effect"
+import { Cause, Deferred, Effect, Exit } from "effect"
 import { BackgroundJob } from "@/background/job"
 import { testEffect } from "../lib/effect"
 
@@ -151,7 +151,7 @@ describe("background.job", () => {
     }),
   )
 
-  it.instance("ignores stale settlements after restarting a failed job", () =>
+  it.instance("blocks same-ID restart until failed-job cleanup settles", () =>
     Effect.gen(function* () {
       const jobs = yield* BackgroundJob.Service
       const fail = yield* Deferred.make<void>()
@@ -173,11 +173,18 @@ describe("background.job", () => {
       yield* Deferred.succeed(fail, undefined)
       expect((yield* jobs.wait({ id })).info?.status).toBe("error")
       yield* Deferred.await(interrupted)
-      yield* jobs.start({ id, type: "test", run: Effect.never })
+      const pendingRestart = yield* Effect.exit(jobs.start({ id, type: "test", run: Effect.never }))
+      expect(Exit.isFailure(pendingRestart)).toBe(true)
+      if (Exit.isFailure(pendingRestart)) {
+        const error = Cause.squash(pendingRestart.cause)
+        expect(error).toBeInstanceOf(BackgroundJob.JobCleanupUnavailableError)
+        if (error instanceof BackgroundJob.JobCleanupUnavailableError) expect(error.state).toBe("pending")
+      }
 
       yield* Deferred.succeed(release, undefined)
-      yield* Effect.yieldNow
-      expect((yield* jobs.get(id))?.status).toBe("running")
+      expect((yield* jobs.cancel(id))?.status).toBe("error")
+      const restarted = yield* jobs.start({ id, type: "test", run: Effect.never })
+      expect(restarted).toMatchObject({ id, type: "test", status: "running" })
       yield* jobs.cancel(id)
     }),
   )

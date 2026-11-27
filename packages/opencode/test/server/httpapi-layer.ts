@@ -1,18 +1,23 @@
 import { NodeHttpServer, NodeServices } from "@effect/platform-node"
+import { Npm } from "@opencode-ai/core/npm"
 import { Config, Layer } from "effect"
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServer } from "effect/unstable/http"
 import { layerWebSocketConstructorGlobal } from "effect/unstable/socket/Socket"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
+import { NpmTest } from "../fake/npm"
 
-const servedRoutes: Layer.Layer<never, Config.ConfigError, HttpServer.HttpServer> = HttpRouter.serve(
-  HttpApiApp.routes,
-  {
-    disableListenLog: true,
-    disableLogger: true,
-  },
+const serve = (routes: typeof HttpApiApp.routes): Layer.Layer<never, Config.ConfigError, HttpServer.HttpServer> =>
+  HttpRouter.serve(routes, { disableListenLog: true, disableLogger: true })
+
+export const httpApiLayer = serve(HttpApiApp.routes).pipe(
+  Layer.provide(layerWebSocketConstructorGlobal),
+  Layer.provideMerge(NodeHttpServer.layerTest),
+  Layer.provideMerge(NodeServices.layer),
 )
 
-export const httpApiLayer = servedRoutes.pipe(
+export const httpApiLayerWithNpmNoop = serve(
+  HttpApiApp.createRoutes(undefined, [[Npm.node, NpmTest.noop]]),
+).pipe(
   Layer.provide(layerWebSocketConstructorGlobal),
   Layer.provideMerge(NodeHttpServer.layerTest),
   Layer.provideMerge(NodeServices.layer),

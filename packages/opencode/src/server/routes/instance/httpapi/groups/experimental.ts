@@ -42,6 +42,15 @@ const ConsoleOrgList = Schema.Struct({
   orgs: Schema.Array(ConsoleOrgOption),
 })
 
+const TaskRouterStatusResponse = Schema.Struct({
+  configured: Schema.Boolean,
+  defaultEnabled: Schema.Boolean,
+  enabled: Schema.Boolean,
+  overridden: Schema.Boolean,
+})
+
+export const TaskRouterTogglePayload = Schema.Struct({ enabled: Schema.Boolean })
+
 export const ConsoleSwitchPayload = Schema.Struct({
   accountID: AccountID,
   orgID: OrgID,
@@ -89,6 +98,7 @@ export const SessionListQuery = Schema.Struct({
 
 export const ExperimentalPaths = {
   capabilities: "/experimental/capabilities",
+  taskRouter: "/experimental/task-router",
   console: "/experimental/console",
   consoleOrgs: "/experimental/console/orgs",
   consoleSwitch: "/experimental/console/switch",
@@ -113,6 +123,26 @@ export const ExperimentalApi = HttpApi.make("experimental")
             identifier: "experimental.capabilities.get",
             summary: "Get experimental capabilities",
             description: "Get experimental features enabled on the OpenCode server.",
+          }),
+        ),
+        HttpApiEndpoint.get("taskRouterStatus", ExperimentalPaths.taskRouter, {
+          query: WorkspaceRoutingQuery,
+          success: described(TaskRouterStatusResponse, "Task model router runtime state"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.taskRouter.status",
+            summary: "Get the task model router runtime state",
+          }),
+        ),
+        HttpApiEndpoint.post("taskRouterToggle", ExperimentalPaths.taskRouter, {
+          query: WorkspaceRoutingQuery,
+          payload: TaskRouterTogglePayload,
+          success: described(TaskRouterStatusResponse, "Task model router runtime state"),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.taskRouter.toggle",
+            summary: "Override the task model router for future new tasks",
           }),
         ),
         HttpApiEndpoint.get("console", ExperimentalPaths.console, {

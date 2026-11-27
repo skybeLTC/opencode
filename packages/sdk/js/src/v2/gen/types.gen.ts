@@ -2044,11 +2044,14 @@ export type Config = {
     openTelemetry?: boolean
     primary_tools?: Array<string>
     task_model_router?: {
+      enabled?: boolean
       backend: "jev" | "chat"
       model: string
       allow: Array<string>
       exclude?: Array<string>
-      metadata_file?: string
+      metadata_file: string
+      minimum_quality_model: string
+      quality_dimensions: Array<"overall" | "coding" | "repository" | "reasoning" | "agentic">
     }
     continue_loop_on_deny?: boolean
     mcp_timeout?: number
@@ -7552,6 +7555,78 @@ export type ExperimentalCapabilitiesGetResponses = {
 
 export type ExperimentalCapabilitiesGetResponse =
   ExperimentalCapabilitiesGetResponses[keyof ExperimentalCapabilitiesGetResponses]
+
+export type ExperimentalTaskRouterStatusData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/task-router"
+}
+
+export type ExperimentalTaskRouterStatusErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalTaskRouterStatusError =
+  ExperimentalTaskRouterStatusErrors[keyof ExperimentalTaskRouterStatusErrors]
+
+export type ExperimentalTaskRouterStatusResponses = {
+  /**
+   * Task model router runtime state
+   */
+  200: {
+    configured: boolean
+    defaultEnabled: boolean
+    enabled: boolean
+    overridden: boolean
+  }
+}
+
+export type ExperimentalTaskRouterStatusResponse =
+  ExperimentalTaskRouterStatusResponses[keyof ExperimentalTaskRouterStatusResponses]
+
+export type ExperimentalTaskRouterToggleData = {
+  body?: {
+    enabled: boolean
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/task-router"
+}
+
+export type ExperimentalTaskRouterToggleErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type ExperimentalTaskRouterToggleError =
+  ExperimentalTaskRouterToggleErrors[keyof ExperimentalTaskRouterToggleErrors]
+
+export type ExperimentalTaskRouterToggleResponses = {
+  /**
+   * Task model router runtime state
+   */
+  200: {
+    configured: boolean
+    defaultEnabled: boolean
+    enabled: boolean
+    overridden: boolean
+  }
+}
+
+export type ExperimentalTaskRouterToggleResponse =
+  ExperimentalTaskRouterToggleResponses[keyof ExperimentalTaskRouterToggleResponses]
 
 export type ExperimentalConsoleGetData = {
   body?: never

@@ -1,5 +1,5 @@
 import * as InstanceState from "@/effect/instance-state"
-import { registerDisposer } from "@/effect/instance-registry"
+import { InstanceRegistry } from "@/effect/instance-registry"
 import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
 import { Plugin } from "@/plugin"
 import { Pty } from "@opencode-ai/core/pty"
@@ -16,9 +16,9 @@ import {
   PTY_CONNECT_TOKEN_HEADER,
   PTY_CONNECT_TOKEN_HEADER_VALUE,
 } from "@/server/shared/pty-ticket"
-import { Effect, Layer, Option, Queue, Schema } from "effect"
+import { Context, Effect, Layer, Option, Queue, Schema } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
-import { HttpApiBuilder } from "effect/unstable/httpapi"
+import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import * as Socket from "effect/unstable/socket/Socket"
 import { InstanceHttpApi } from "../api"
 import * as ApiError from "../errors"
@@ -35,6 +35,47 @@ const ticketScope = Effect.gen(function* () {
   return { directory: instance?.directory, workspaceID }
 })
 
+class PtyGenerationClosed extends Schema.TaggedErrorClass<PtyGenerationClosed>()("PtyGenerationClosed", {}) {}
+
+const legacyPtyAccess = Effect.gen(function* () {
+  const locations = yield* LocationServiceMap.Service
+  // Both legacy groups share this owner table and map in the app layer. Do not
+  // invalidate a directory for a generation that never acquired its entry.
+  const owners = new Map<string, InstanceRegistry.Generation>()
+  const refFor = (directory: string) => Location.Ref.make({ directory: AbsolutePath.make(directory) })
+  const unregister = InstanceRegistry.registerDisposer(async (generation) => {
+    const { directory } = generation
+    if (owners.get(directory) !== generation) return
+    await Effect.runPromise(locations.invalidate(refFor(directory)))
+    if (owners.get(directory) === generation) owners.delete(directory)
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(unregister))
+
+  return Effect.fnUntraced(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
+    const context = yield* InstanceState.context
+    const generation = InstanceRegistry.generationFor(context)
+    const { directory } = generation
+    return yield* InstanceRegistry.withAdmission(
+      generation,
+      Effect.gen(function* () {
+        const owner = owners.get(directory)
+        if (owner && owner !== generation) return yield* new PtyGenerationClosed()
+        owners.set(directory, generation)
+        return yield* effect.pipe(Effect.provide(locations.get(refFor(directory))))
+      }),
+      () => Effect.fail(new PtyGenerationClosed()),
+    )
+  })
+})
+
+class LegacyPtyAccess extends Context.Service<LegacyPtyAccess, Effect.Success<typeof legacyPtyAccess>>()(
+  "@opencode/LegacyPtyAccess",
+) {}
+
+const legacyPtyLayer = Layer.effect(LegacyPtyAccess, legacyPtyAccess).pipe(Layer.provide(locationServiceMapLayer))
+
+const ptyNotFound = (ptyID: PtyID) => new ApiError.PtyNotFoundError({ ptyID, message: `PTY session not found: ${ptyID}` })
+
 // Legacy surface compatibility: before exited-session retention, sessions vanished the moment
 // their process exited. These routes preserve that observable behavior — exited sessions are
 // invisible here — while the canonical /api/pty surface exposes them until removal.
@@ -43,26 +84,16 @@ export const ptyHandlers = HttpApiBuilder.group(InstanceHttpApi, "pty", (handler
     const tickets = yield* PtyTicket.Service
     const cors = yield* CorsConfig
     const plugin = yield* Plugin.Service
-    const locations = yield* LocationServiceMap.Service
-    const unregister = registerDisposer((directory) =>
-      Effect.runPromise(locations.invalidate(Location.Ref.make({ directory: AbsolutePath.make(directory) }))),
-    )
-    yield* Effect.addFinalizer(() => Effect.sync(unregister))
-
-    const pty = Effect.fnUntraced(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
-      return yield* effect.pipe(
-        Effect.provide(
-          locations.get(Location.Ref.make({ directory: AbsolutePath.make((yield* InstanceState.context).directory) })),
-        ),
-      )
-    })
+    const pty = yield* LegacyPtyAccess
 
     const shells = Effect.fn("PtyHttpApi.shells")(function* () {
       return yield* Effect.promise(() => Shell.list())
     })
 
     const list = Effect.fn("PtyHttpApi.list")(function* () {
-      const sessions = yield* pty(Pty.Service.use((service) => service.list()))
+      const sessions = yield* pty(Pty.Service.use((service) => service.list())).pipe(
+        Effect.catchTag("PtyGenerationClosed", () => Effect.succeed([])),
+      )
       return sessions.filter((info) => info.status === "running")
     })
 
@@ -78,19 +109,15 @@ export const ptyHandlers = HttpApiBuilder.group(InstanceHttpApi, "pty", (handler
             env: { ...ctx.payload.env, ...shell.env },
           }),
         ),
-      )
+      ).pipe(Effect.catchTag("PtyGenerationClosed", () => new HttpApiError.BadRequest({})))
     })
 
     const get = Effect.fn("PtyHttpApi.get")(function* (ctx: { params: { ptyID: PtyID } }) {
       return yield* pty(Pty.Service.use((service) => service.get(ctx.params.ptyID))).pipe(
-        Effect.catchTag(
-          "Pty.NotFoundError",
-          (error) =>
-            new ApiError.PtyNotFoundError({
-              ptyID: error.ptyID,
-              message: `PTY session not found: ${error.ptyID}`,
-            }),
-        ),
+        Effect.catchTags({
+          "Pty.NotFoundError": (error) => ptyNotFound(error.ptyID),
+          PtyGenerationClosed: () => ptyNotFound(ctx.params.ptyID),
+        }),
         Effect.flatMap((info) =>
           info.status === "running"
             ? Effect.succeed(info)
@@ -115,28 +142,20 @@ export const ptyHandlers = HttpApiBuilder.group(InstanceHttpApi, "pty", (handler
           }),
         ),
       ).pipe(
-        Effect.catchTag(
-          "Pty.NotFoundError",
-          (error) =>
-            new ApiError.PtyNotFoundError({
-              ptyID: error.ptyID,
-              message: `PTY session not found: ${error.ptyID}`,
-            }),
-        ),
+        Effect.catchTags({
+          "Pty.NotFoundError": (error) => ptyNotFound(error.ptyID),
+          PtyGenerationClosed: () => ptyNotFound(ctx.params.ptyID),
+        }),
       )
     })
 
     const remove = Effect.fn("PtyHttpApi.remove")(function* (ctx: { params: { ptyID: PtyID } }) {
       yield* get(ctx)
       yield* pty(Pty.Service.use((service) => service.remove(ctx.params.ptyID))).pipe(
-        Effect.catchTag(
-          "Pty.NotFoundError",
-          (error) =>
-            new ApiError.PtyNotFoundError({
-              ptyID: error.ptyID,
-              message: `PTY session not found: ${error.ptyID}`,
-            }),
-        ),
+        Effect.catchTags({
+          "Pty.NotFoundError": (error) => ptyNotFound(error.ptyID),
+          PtyGenerationClosed: () => ptyNotFound(ctx.params.ptyID),
+        }),
       )
       return true
     })
@@ -158,25 +177,13 @@ export const ptyHandlers = HttpApiBuilder.group(InstanceHttpApi, "pty", (handler
       .handle("remove", remove)
       .handle("connectToken", connectToken)
   }),
-).pipe(Layer.provide(locationServiceMapLayer))
+).pipe(Layer.provide(legacyPtyLayer))
 
 export const ptyConnectHandlers = HttpApiBuilder.group(PtyConnectApi, "pty-connect", (handlers) =>
   Effect.gen(function* () {
     const tickets = yield* PtyTicket.Service
     const cors = yield* CorsConfig
-    const locations = yield* LocationServiceMap.Service
-    const unregister = registerDisposer((directory) =>
-      Effect.runPromise(locations.invalidate(Location.Ref.make({ directory: AbsolutePath.make(directory) }))),
-    )
-    yield* Effect.addFinalizer(() => Effect.sync(unregister))
-
-    const pty = Effect.fnUntraced(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
-      return yield* effect.pipe(
-        Effect.provide(
-          locations.get(Location.Ref.make({ directory: AbsolutePath.make((yield* InstanceState.context).directory) })),
-        ),
-      )
-    })
+    const pty = yield* LegacyPtyAccess
 
     return handlers.handleRaw(
       "connect",
@@ -192,7 +199,10 @@ export const ptyConnectHandlers = HttpApiBuilder.group(PtyConnectApi, "pty-conne
 
         const exists = yield* pty(Pty.Service.use((service) => service.get(ctx.params.ptyID))).pipe(
           Effect.map((info) => info.status === "running"),
-          Effect.catchTag("Pty.NotFoundError", () => Effect.succeed(false)),
+          Effect.catchTags({
+            "Pty.NotFoundError": () => Effect.succeed(false),
+            PtyGenerationClosed: () => Effect.succeed(false),
+          }),
         )
         if (!exists) return HttpServerResponse.empty({ status: 404 })
 
@@ -222,7 +232,7 @@ export const ptyConnectHandlers = HttpApiBuilder.group(PtyConnectApi, "pty-conne
         // Outbound frames flow through one queue drained by a single writer so replay, live
         // output, and the close frame keep their order.
         const outbox = yield* Queue.unbounded<string | Uint8Array | Socket.CloseEvent>()
-        const attachment = yield* pty(
+        const attach = pty(
           Pty.Service.use((service) =>
             service.attach(ctx.params.ptyID, {
               cursor,
@@ -236,37 +246,44 @@ export const ptyConnectHandlers = HttpApiBuilder.group(PtyConnectApi, "pty-conne
               closeAccepted(new Socket.CloseEvent(4404, "session not found")).pipe(Effect.as(undefined)),
             "Pty.ExitedError": () =>
               closeAccepted(new Socket.CloseEvent(4404, "session not found")).pipe(Effect.as(undefined)),
+            PtyGenerationClosed: () =>
+              closeAccepted(new Socket.CloseEvent(4404, "session not found")).pipe(Effect.as(undefined)),
           }),
         )
-        if (!attachment) return HttpServerResponse.empty()
+        return yield* Effect.acquireUseRelease(
+          attach,
+          (attachment) => Effect.gen(function* () {
+            if (!attachment) return HttpServerResponse.empty()
 
-        for (const chunk of PtyProtocol.chunks(attachment.replay)) Queue.offerUnsafe(outbox, chunk)
-        Queue.offerUnsafe(outbox, PtyProtocol.metaFrame(attachment.cursor))
-        attachment.activate()
+            for (const chunk of PtyProtocol.chunks(attachment.replay)) Queue.offerUnsafe(outbox, chunk)
+            Queue.offerUnsafe(outbox, PtyProtocol.metaFrame(attachment.cursor))
+            attachment.activate()
 
-        const drain = Effect.gen(function* () {
-          while (true) {
-            const item = yield* Queue.take(outbox)
-            yield* write(item)
-            if (item instanceof Socket.CloseEvent) return
-          }
-        })
+            const drain = Effect.gen(function* () {
+              while (true) {
+                const item = yield* Queue.take(outbox)
+                yield* write(item)
+                if (item instanceof Socket.CloseEvent) return
+              }
+            })
 
-        // The reader runs concurrently with the writer; whichever finishes first ends the
-        // connection and the attachment is always released.
-        yield* Effect.race(
-          drain,
-          socket.runRaw((message) => {
-            const decoded = PtyProtocol.decodeInput(message)
-            if (decoded !== undefined) attachment.write(decoded)
+            // The reader runs concurrently with the writer. The generation
+            // lease ended at attach; detach also covers setup failures.
+            yield* Effect.race(
+              drain,
+              socket.runRaw((message) => {
+                const decoded = PtyProtocol.decodeInput(message)
+                if (decoded !== undefined) attachment.write(decoded)
+              }),
+            ).pipe(
+              Effect.catchReason("SocketError", "SocketCloseError", () => Effect.void),
+              Effect.orDie,
+            )
+            return HttpServerResponse.empty()
           }),
-        ).pipe(
-          Effect.catchReason("SocketError", "SocketCloseError", () => Effect.void),
-          Effect.ensuring(Effect.sync(() => attachment.detach())),
-          Effect.orDie,
+          (attachment) => Effect.sync(() => attachment?.detach()),
         )
-        return HttpServerResponse.empty()
       }),
     )
   }),
-).pipe(Layer.provide(locationServiceMapLayer))
+).pipe(Layer.provide(legacyPtyLayer))

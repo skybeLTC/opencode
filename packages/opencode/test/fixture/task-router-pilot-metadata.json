@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "models": {
+    "openai-llm/gpt-6-luna:max": {"quality":{"overall":28}},
+    "openai-llm/gpt-6.1-terra:max": {
+      "quality":{"overall":51},
+      "pricing":{"input":1,"output":5,"source":"synthetic pilot","observed_on":"2026-11-26"}
+    },
+    "openai-llm/gpt-6.1-sol:max": {
+      "quality":{"overall":55},
+      "pricing":{"input":2,"output":10,"source":"synthetic pilot","observed_on":"2026-11-26"}
+    }
+  }
+}

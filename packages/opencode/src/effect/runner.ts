@@ -3,7 +3,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Latch, Schema, Scope, Synchronize
 export interface Runner<A, E = never> {
   readonly state: State<A, E>
   readonly busy: boolean
-  readonly ensureRunning: (work: Effect.Effect<A, E>) => Effect.Effect<A, E>
+  readonly ensureRunning: (work: Effect.Effect<A, E>, control?: Control) => Effect.Effect<A, E>
   readonly startShell: (work: Effect.Effect<A, E>, ready?: Latch.Latch) => Effect.Effect<A, E | Busy>
   readonly cancel: Effect.Effect<void>
 }
@@ -11,10 +11,41 @@ export interface Runner<A, E = never> {
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
 export class Busy extends Schema.TaggedErrorClass<Busy>()("RunnerBusy", {}) {}
 
+/** One submitted work item; stopping it before admission permanently seals it. */
+export function control() {
+  let stopAccepted: Effect.Effect<void> | undefined
+  let stopped = false
+  const completion = Deferred.makeUnsafe<Exit.Exit<void>>()
+  return {
+    get stopped() { return stopped },
+    accept(stop: Effect.Effect<void>) {
+      if (stopped || stopAccepted) return false
+      stopAccepted = stop
+      return true
+    },
+    stop: Effect.suspend(() => {
+      if (stopped) return Deferred.await(completion).pipe(Effect.flatMap((exit) => exit))
+      stopped = true
+      return (stopAccepted ?? Effect.void).pipe(
+        Effect.exit,
+        Effect.tap((exit) => Deferred.succeed(completion, exit)),
+        Effect.flatMap((exit) => exit),
+      )
+    }).pipe(Effect.uninterruptible),
+  }
+}
+
+export type Control = ReturnType<typeof control>
+
 interface RunHandle<A, E> {
   id: number
   done: Deferred.Deferred<A, E | Cancelled>
   fiber: Fiber.Fiber<A, E>
+  stop: StopState
+}
+
+interface StopState {
+  claimed?: Deferred.Deferred<Exit.Exit<void>>
 }
 
 interface ShellHandle<A, E> {
@@ -28,6 +59,7 @@ interface PendingHandle<A, E> {
   id: number
   done: Deferred.Deferred<A, E | Cancelled>
   work: Effect.Effect<A, E>
+  stop: StopState
 }
 
 export type State<A, E> =
@@ -80,14 +112,13 @@ export const make = <A, E = never>(
         ] as const,
     ).pipe(Effect.flatten)
 
-  const startRun = (work: Effect.Effect<A, E>, done: Deferred.Deferred<A, E | Cancelled>) =>
+  const startRun = ({ id, work, done, stop }: PendingHandle<A, E>) =>
     Effect.gen(function* () {
-      const id = next()
       const fiber = yield* work.pipe(
         Effect.onExit((exit) => finishRun(id, done, exit)),
         Effect.forkIn(scope),
       )
-      return { id, done, fiber } satisfies RunHandle<A, E>
+      return { id, done, fiber, stop } satisfies RunHandle<A, E>
     })
 
   const finishShell = (id: number) =>
@@ -98,7 +129,7 @@ export const make = <A, E = never>(
           return [idle, { _tag: "Idle" }] as const
         }
         if (st._tag === "ShellThenRun" && st.shell.id === id) {
-          const run = yield* startRun(st.run.work, st.run.done)
+          const run = yield* startRun(st.run)
           return [Effect.void, { _tag: "Running", run }] as const
         }
         return [Effect.void, st] as const
@@ -112,28 +143,47 @@ export const make = <A, E = never>(
       yield* Fiber.interrupt(shell.fiber)
     })
 
-  const ensureRunning = (work: Effect.Effect<A, E>) =>
+  const stopRun = (run: RunHandle<A, E>) => Effect.gen(function* () {
+    yield* Fiber.interrupt(run.fiber)
+    yield* Deferred.fail(run.done, new Cancelled()).pipe(Effect.asVoid)
+    yield* idleIfCurrent()
+  })
+
+  // Called only in the atomic state transition. The returned effect runs outside
+  // the lock and publishes its Exit even if the caller was interrupted.
+  const claimStop = (run: RunHandle<A, E>) => {
+    const completion = Deferred.makeUnsafe<Exit.Exit<void>>()
+    run.stop.claimed = completion
+    return stopRun(run).pipe(
+      Effect.exit,
+      Effect.tap((exit) => Deferred.succeed(completion, exit)),
+      Effect.flatMap((exit) => exit),
+    )
+  }
+
+  const stopExact = (id: number, stop: StopState) => SynchronizedRef.modify(ref, (st): readonly [Effect.Effect<void>, State<A, E>] => {
+    if (stop.claimed) return [Deferred.await(stop.claimed).pipe(Effect.flatMap((exit) => exit)), st]
+    if (st._tag === "Running" && st.run.id === id) return [claimStop(st.run), { _tag: "Idle" }]
+    if (st._tag === "ShellThenRun" && st.run.id === id) return [
+      Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.asVoid),
+      { _tag: "Shell", shell: st.shell },
+    ]
+    return [Effect.void, st]
+  }).pipe(Effect.flatten)
+
+  const ensureRunning = (work: Effect.Effect<A, E>, owner?: Control) =>
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
-        switch (st._tag) {
-          case "Running":
-          case "ShellThenRun":
-            return [awaitDone(st.run.done), st] as const
-          case "Shell": {
-            const run = {
-              id: next(),
-              done: yield* Deferred.make<A, E | Cancelled>(),
-              work,
-            } satisfies PendingHandle<A, E>
-            return [awaitDone(run.done), { _tag: "ShellThenRun", shell: st.shell, run }] as const
-          }
-          case "Idle": {
-            const done = yield* Deferred.make<A, E | Cancelled>()
-            const run = yield* startRun(work, done)
-            return [awaitDone(done), { _tag: "Running", run }] as const
-          }
-        }
+        if (owner?.stopped) return [onInterrupt ?? Effect.interrupt, st] as const
+        if (st._tag === "Running" || st._tag === "ShellThenRun") return [awaitDone(st.run.done), st] as const
+        const pending: PendingHandle<A, E> = { id: next(), done: yield* Deferred.make<A, E | Cancelled>(), work, stop: {} }
+        if (owner && !owner.accept(stopExact(pending.id, pending.stop))) return [onInterrupt ?? Effect.interrupt, st] as const
+        if (st._tag === "Shell") return [
+          awaitDone(pending.done), { _tag: "ShellThenRun", shell: st.shell, run: pending },
+        ] as const
+        const run = yield* startRun(pending)
+        return [awaitDone(run.done), { _tag: "Running", run }] as const
       }),
     ).pipe(Effect.flatten)
 
@@ -174,11 +224,7 @@ export const make = <A, E = never>(
         return [Effect.void, st] as const
       case "Running":
         return [
-          Effect.gen(function* () {
-            yield* Fiber.interrupt(st.run.fiber)
-            yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.asVoid)
-            yield* idleIfCurrent()
-          }),
+          claimStop(st.run),
           { _tag: "Idle" } as const,
         ] as const
       case "Shell":
@@ -199,7 +245,7 @@ export const make = <A, E = never>(
           { _tag: "Idle" } as const,
         ] as const
     }
-  }).pipe(Effect.flatten)
+  }).pipe(Effect.flatten, Effect.uninterruptible)
 
   return {
     get state() {

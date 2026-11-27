@@ -46,6 +46,10 @@ import type {
   ExperimentalSessionBackgroundResponses,
   ExperimentalSessionListErrors,
   ExperimentalSessionListResponses,
+  ExperimentalTaskRouterStatusErrors,
+  ExperimentalTaskRouterStatusResponses,
+  ExperimentalTaskRouterToggleErrors,
+  ExperimentalTaskRouterToggleResponses,
   ExperimentalWorkspaceAdapterListErrors,
   ExperimentalWorkspaceAdapterListResponses,
   ExperimentalWorkspaceCreateErrors,
@@ -693,6 +697,79 @@ export class Capabilities extends HeyApiClient {
   }
 }
 
+export class TaskRouter extends HeyApiClient {
+  /**
+   * Get the task model router runtime state
+   */
+  public status<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalTaskRouterStatusResponses,
+      ExperimentalTaskRouterStatusErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/task-router",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Override the task model router for future new tasks
+   */
+  public toggle<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      enabled?: boolean
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "enabled" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalTaskRouterToggleResponses,
+      ExperimentalTaskRouterToggleErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/task-router",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+}
+
 export class Console extends HeyApiClient {
   /**
    * Get active Console provider metadata
@@ -1249,6 +1326,11 @@ export class Experimental extends HeyApiClient {
   private _capabilities?: Capabilities
   get capabilities(): Capabilities {
     return (this._capabilities ??= new Capabilities({ client: this.client }))
+  }
+
+  private _taskRouter?: TaskRouter
+  get taskRouter(): TaskRouter {
+    return (this._taskRouter ??= new TaskRouter({ client: this.client }))
   }
 
   private _console?: Console

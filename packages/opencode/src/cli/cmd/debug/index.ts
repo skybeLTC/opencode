@@ -15,6 +15,7 @@ import { SnapshotCommand } from "./snapshot"
 import { AgentCommand } from "./agent"
 import { StartupCommand } from "./startup"
 import { V2Command } from "./v2"
+import { TaskRouterCatalog } from "@/tool/task-router-catalog"
 
 export const DebugCommand = cmd({
   command: "debug",
@@ -22,6 +23,7 @@ export const DebugCommand = cmd({
   builder: (yargs) =>
     yargs
       .command(ConfigCommand)
+      .command(TaskRouterCommand)
       .command(LSPCommand)
       .command(RipgrepCommand)
       .command(FileCommand)
@@ -36,6 +38,23 @@ export const DebugCommand = cmd({
       .command(WaitCommand)
       .demandCommand(),
   async handler() {},
+})
+
+const TaskRouterCommand = effectCmd({
+  command: "task-router",
+  describe: "show the initialized Task Router candidate report",
+  builder: (yargs) => yargs.option("json", { type: "boolean", describe: "emit only the whitelisted candidate audit snapshot" }),
+  handler: Effect.fn("Cli.debug.taskRouter")(function* (args) {
+    const catalog = yield* TaskRouterCatalog.Service
+    const state = yield* catalog.current()
+    if (args.json) {
+      process.stdout.write(JSON.stringify(TaskRouterCatalog.auditSnapshot(state)) + "\n")
+      return
+    }
+    const text = TaskRouterCatalog.report(state) || "Task Router is not configured for this instance"
+    const eligible = state.status === "ready" ? state.eligible.map((candidate) => `  eligible ${JSON.stringify(candidate.id)}`) : []
+    process.stdout.write([text, ...eligible].join("\n") + "\n")
+  }),
 })
 
 const WaitCommand = effectCmd({

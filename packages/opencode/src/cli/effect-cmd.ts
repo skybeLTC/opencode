@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect"
 import type { AppServices } from "@/effect/app-runtime"
 import type { InstanceStore } from "@/project/instance-store"
 import { cmd, type WithDoubleDash } from "./cmd/cmd"
+import { withInstanceCleanup } from "./instance-cleanup"
 
 /**
  * User-visible command failure. Throw via `fail("...")` from an effectCmd handler
@@ -26,9 +27,9 @@ interface EffectCmdOpts<Args, A> {
    * Whether the command needs a project InstanceContext. Defaults to true.
    *
    * `true` (default): wraps the handler in `InstanceStore.Service.provide({directory})`
-   * so `InstanceRef` resolves to a loaded `InstanceContext`. Auto-disposes via
-   * `Effect.ensuring(store.dispose(ctx))` on every Exit (matches the legacy
-   * `bootstrap()` finally-disposal). Runs InstanceBootstrap (config + plugin
+   * so `InstanceRef` resolves to a loaded `InstanceContext`. Disposes after
+   * the handler settles, preserving the handler error if cleanup also fails.
+   * Runs InstanceBootstrap (config + plugin
    * init + LSP/File/etc forks) eagerly.
    *
    * `false`: skip the instance entirely. Saves the InstanceBootstrap work and
@@ -53,10 +54,8 @@ interface EffectCmdOpts<Args, A> {
  * Effect-native CLI command builder. Wraps yargs `cmd()` so the handler body is
  * an `Effect` with `InstanceRef` provided and any `AppServices` yieldable.
  *
- * The handler is wrapped in `Effect.ensuring(store.dispose(ctx))` so the loaded
- * InstanceContext is disposed (runDisposers + IPC `server.instance.disposed`)
- * on every Exit — success, typed failure, defect, or interruption. Matches the
- * legacy `bootstrap()` finally-disposal semantics without per-handler boilerplate.
+ * Like `bootstrap()`, the handler always attempts disposal of its loaded
+ * InstanceContext after it settles, even when the handler fails.
  *
  * Errors propagate to the existing top-level handler in `src/index.ts`; use
  * `fail("...")` for user-visible domain failures (clean exit, formatted message).
@@ -87,10 +86,9 @@ export const effectCmd = <Args, A>(opts: EffectCmdOpts<Args, A>) =>
       const { store, ctx } = await AppRuntime.runPromise(
         InstanceStore.Service.use((store) => store.load({ directory }).pipe(Effect.map((ctx) => ({ store, ctx })))),
       )
-      try {
-        await AppRuntime.runPromise(opts.handler(args).pipe(Effect.provideService(InstanceRef, ctx)))
-      } finally {
-        await AppRuntime.runPromise(store.dispose(ctx))
-      }
+      await withInstanceCleanup(
+        () => AppRuntime.runPromise(opts.handler(args).pipe(Effect.provideService(InstanceRef, ctx))),
+        () => AppRuntime.runPromise(store.dispose(ctx)),
+      )
     },
   })

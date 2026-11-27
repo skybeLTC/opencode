@@ -2,7 +2,9 @@ import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
+import { InstanceRegistry } from "@/effect/instance-registry"
 import { InstanceState } from "@/effect/instance-state"
+import * as TaskRouterRuntime from "@/tool/task-model-router-runtime"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { MCP } from "@/mcp"
 import { Project } from "@/project/project"
@@ -15,7 +17,7 @@ import { Effect, Option } from "effect"
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
-import { ConsoleSwitchPayload, SessionListQuery, ToolListQuery, WorktreeApiError } from "../groups/experimental"
+import { ConsoleSwitchPayload, SessionListQuery, TaskRouterTogglePayload, ToolListQuery, WorktreeApiError } from "../groups/experimental"
 
 function mapWorktreeError<A, R>(self: Effect.Effect<A, Worktree.Error, R>) {
   return self.pipe(
@@ -38,6 +40,25 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
 
     const capabilities = Effect.fn("ExperimentalHttpApi.capabilities")(function* () {
       return { backgroundSubagents: flags.experimentalBackgroundSubagents }
+    })
+
+    const taskRouterStatus = Effect.fn("ExperimentalHttpApi.taskRouterStatus")(function* () {
+      const current = yield* config.get()
+      const generation = yield* InstanceState.generation
+      return TaskRouterRuntime.status(generation, current.experimental?.task_model_router)
+    })
+
+    const taskRouterToggle = Effect.fn("ExperimentalHttpApi.taskRouterToggle")(function* (ctx: {
+      payload: typeof TaskRouterTogglePayload.Type
+    }) {
+      const current = yield* config.get()
+      const router = current.experimental?.task_model_router
+      if (!router) {
+        return yield* Effect.fail(new HttpApiError.BadRequest({}))
+      }
+      const generation = yield* InstanceState.generation
+      if (InstanceRegistry.isClosing(generation)) return yield* Effect.fail(new HttpApiError.BadRequest({}))
+      return TaskRouterRuntime.set(generation, router, ctx.payload.enabled)
     })
 
     const getConsole = Effect.fn("ExperimentalHttpApi.console")(function* () {
@@ -177,6 +198,8 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
 
     return handlers
       .handle("capabilities", capabilities)
+      .handle("taskRouterStatus", taskRouterStatus)
+      .handle("taskRouterToggle", taskRouterToggle)
       .handle("console", getConsole)
       .handle("consoleOrgs", listConsoleOrgs)
       .handle("consoleSwitch", switchConsole)

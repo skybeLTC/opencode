@@ -2,8 +2,9 @@ import { afterEach, describe, expect } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Npm } from "@opencode-ai/core/npm"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import { Agent } from "../../src/agent/agent"
 import { Auth } from "@/auth"
 import { Provider } from "@/provider/provider"
@@ -17,13 +18,19 @@ import type { SessionPrompt } from "../../src/session/prompt"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
+import { TaskAdmission } from "@/session/task-admission"
 
 import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
 import { Truncate } from "@/tool/truncate"
 import { ToolRegistry } from "@/tool/registry"
+import { TaskRouterCatalog } from "@/tool/task-router-catalog"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { InstanceState } from "@/effect/instance-state"
+import { Runner } from "@/effect/runner"
+import * as TaskRouterRuntime from "../../src/tool/task-model-router-runtime"
 import { disposeAllInstances } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
+import { NpmTest } from "../fake/npm"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 
@@ -52,11 +59,15 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
       SessionStatus.node,
       Truncate.node,
       ToolRegistry.node,
+      TaskRouterCatalog.node,
       Database.node,
       RuntimeFlags.node,
       Ripgrep.node,
     ]),
-    [[RuntimeFlags.node, RuntimeFlags.layer(flags)]],
+    [
+      [Npm.node, NpmTest.noop],
+      [RuntimeFlags.node, RuntimeFlags.layer(flags)],
+    ],
   )
 
 const it = testEffect(layer())
@@ -172,6 +183,21 @@ function reply(
 }
 
 describe("tool.task", () => {
+  it.instance("an already aborted invocation creates no Child", () => Effect.gen(function* () {
+    const { chat, assistant } = yield* seed()
+    const sessions = yield* Session.Service
+    const tool = yield* TaskTool
+    const def = yield* tool.init()
+    const abort = new AbortController()
+    abort.abort()
+    const result = yield* Effect.exit(def.execute({ description: "closed", prompt: "do not start", subagent_type: "general" }, {
+      sessionID: chat.id, messageID: assistant.id, agent: "build", abort: abort.signal,
+      extra: { promptOps: stubOps() }, messages: [], metadata: () => Effect.void, ask: () => Effect.void,
+    }))
+    expect(Exit.isFailure(result)).toBe(true)
+    expect(yield* sessions.children(chat.id)).toEqual([])
+  }))
+
   it.instance(
     "description sorts subagents by name and is stable across calls",
     () =>
@@ -468,6 +494,416 @@ describe("tool.task", () => {
 
       const exit = yield* Fiber.await(fiber)
       expect(Exit.isSuccess(exit)).toBe(true)
+    }),
+  )
+
+  it.instance("soft abort and explicit cancel share one failed runner cleanup", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const jobs = yield* BackgroundJob.Service
+      const ready = yield* Deferred.make<SessionID>()
+      const stopping = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const abort = new AbortController()
+      const listening = defer<void>()
+      const register = abort.signal.addEventListener.bind(abort.signal)
+      abort.signal.addEventListener = (...args: Parameters<typeof register>) => {
+        register(...args)
+        if (args[0] === "abort") listening.resolve(undefined)
+      }
+      const failure = new Error("controlled shared runner cleanup failure")
+      let stops = 0
+      const promptOps: TaskPromptOps = {
+        cancel: () => Effect.gen(function* () {
+          stops++
+          yield* Deferred.succeed(stopping, undefined)
+          yield* Deferred.await(release)
+          return yield* Effect.die(failure)
+        }),
+        resolvePromptParts: (text) => Effect.succeed([{ type: "text" as const, text }]),
+        prompt: (input) => Deferred.succeed(ready, input.sessionID).pipe(Effect.andThen(Effect.never)),
+      }
+      const foreground = yield* Effect.forkChild(def.execute(
+        { description: "inspect bug", prompt: "look into the cache key path", subagent_type: "general" },
+        {
+          sessionID: chat.id, messageID: assistant.id, agent: "build", abort: abort.signal,
+          extra: { promptOps }, messages: [], metadata: () => Effect.void, ask: () => Effect.void,
+        },
+      ))
+      const child = yield* Deferred.await(ready).pipe(Effect.timeout("3 seconds"))
+      yield* Effect.promise(() => listening.promise).pipe(Effect.timeout("3 seconds"))
+      abort.abort()
+      const cancelled = yield* Effect.gen(function* () {
+        yield* Deferred.await(stopping).pipe(Effect.timeout("3 seconds"))
+        const watcher = yield* Effect.forkChild(Effect.exit(jobs.cancel(child)), { startImmediately: true })
+        expect((yield* jobs.get(child))?.status).toBe("cancelled")
+        return watcher
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      const outcome = yield* Fiber.join(cancelled).pipe(Effect.timeout("3 seconds"))
+      expect(stops).toBe(1)
+      expect(Exit.isFailure(outcome)).toBe(true)
+      if (Exit.isFailure(outcome)) {
+        const error = Cause.squash(outcome.cause)
+        expect(error).toBeInstanceOf(AggregateError)
+        if (error instanceof AggregateError) expect(error.errors.map(String).join("\n")).toContain(failure.message)
+      }
+      expect(Exit.isFailure(yield* Fiber.await(foreground).pipe(Effect.timeout("3 seconds")))).toBe(true)
+    }),
+  )
+
+  it.instance("fences a late TaskTool admission on the cancelling parent run without locking the next run", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const jobs = yield* BackgroundJob.Service
+      const state = yield* SessionRunState.Service
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const parentEntered = yield* Deferred.make<void>()
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const allowLate = yield* Deferred.make<void>()
+      const bodyFinished = yield* Deferred.make<void>()
+      const rejected = yield* Deferred.make<Exit.Exit<unknown, unknown>>()
+      let prompts = 0
+      const lateTask = def.execute({ description: "late test child", prompt: "inspect test", subagent_type: "general" }, {
+        sessionID: chat.id, messageID: assistant.id, agent: "build", abort: new AbortController().signal,
+        extra: { promptOps: stubOps({ text: "new run", onPrompt: () => { prompts++ } }) },
+        messages: [], metadata: () => Effect.void, ask: () => Effect.void,
+      })
+      const parentResult = Effect.succeed({ info: assistant, parts: [] })
+      const parentRun = yield* Effect.forkChild(state.ensureRunning(chat.id, parentResult, Effect.gen(function* () {
+        yield* Deferred.succeed(parentEntered, undefined)
+        yield* Deferred.await(allowLate)
+        yield* Deferred.succeed(rejected, yield* Effect.exit(lateTask))
+        yield* Deferred.await(bodyFinished)
+        return yield* parentResult
+      })))
+      yield* Deferred.await(parentEntered).pipe(Effect.timeout("3 seconds"))
+      yield* jobs.start({
+        id: "q2-descendant-initial", type: "probe", metadata: { parentSessionId: chat.id },
+        run: Effect.never,
+        onCleanup: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      })
+      const cancel = yield* Effect.forkChild(state.cancelTask(chat.id), { startImmediately: true })
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(entered).pipe(Effect.timeout("3 seconds"))
+        yield* Deferred.succeed(allowLate, undefined)
+        const result = yield* Deferred.await(rejected).pipe(Effect.timeout("3 seconds"))
+        expect(Exit.isFailure(result)).toBe(true)
+        if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain("new descendant work is closed")
+        expect(prompts).toBe(0)
+        expect((yield* jobs.list()).map(job => job.id)).toEqual(["q2-descendant-initial"])
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      yield* Fiber.join(cancel).pipe(Effect.timeout("3 seconds"))
+      yield* Fiber.await(parentRun).pipe(Effect.timeout("3 seconds"))
+      expect((yield* jobs.get("q2-descendant-initial"))?.status).toBe("cancelled")
+      yield* state.ensureRunning(chat.id, parentResult, lateTask.pipe(Effect.andThen(parentResult))).pipe(Effect.timeout("3 seconds"))
+      expect(prompts).toBe(1)
+    }),
+  )
+
+  it.instance("parent cancellation observes cleanup failure of an already-cancelled descendant", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const sessions = yield* Session.Service
+      const jobs = yield* BackgroundJob.Service
+      const state = yield* SessionRunState.Service
+      const child = yield* sessions.create({ parentID: chat.id, title: "cleanup probe child" })
+      const entered = yield* Deferred.make<TaskAdmission.Admission>()
+      const parentResult = Effect.succeed({ info: assistant, parts: [] })
+      const parentRun = yield* Effect.forkChild(state.ensureRunning(chat.id, parentResult, Effect.gen(function* () {
+        const admission = yield* TaskAdmission.Current
+        if (!admission) return yield* Effect.die("test parent has no admission")
+        yield* Deferred.succeed(entered, admission)
+        return yield* Effect.never
+      })))
+      const admission = yield* Deferred.await(entered).pipe(Effect.timeout("3 seconds"))
+      const submission = yield* TaskAdmission.submission(child.id, admission)
+      const failure = new Error("R14_DESCENDANT_CLEANUP_FAILURE")
+      let cleanupCalls = 0
+      yield* admission.admit(jobs.start({
+        id: child.id, type: "task", metadata: { parentSessionId: chat.id, sessionId: child.id },
+        onRegistered: submission.register,
+        run: Effect.never,
+        onCleanup: () => Effect.sync(() => { cleanupCalls++ }).pipe(Effect.andThen(Effect.die(failure))),
+      }))
+      const explicit = yield* Effect.exit(jobs.cancel(child.id))
+      expect(Exit.isFailure(explicit)).toBe(true)
+      if (Exit.isFailure(explicit)) expect(Cause.pretty(explicit.cause)).toContain(failure.message)
+      expect((yield* jobs.get(child.id))?.status).toBe("cancelled")
+      const parent = yield* Effect.exit(state.cancelTask(chat.id))
+      yield* Fiber.await(parentRun).pipe(Effect.timeout("3 seconds"))
+      expect(cleanupCalls).toBe(1)
+      expect(Exit.isFailure(parent)).toBe(true)
+      if (Exit.isFailure(parent)) expect(Cause.pretty(parent.cause)).toContain(failure.message)
+    }),
+  )
+
+  it.instance("public cancel still stops the runner and reaches other work after a cleanup failure", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const jobs = yield* BackgroundJob.Service
+      const state = yield* SessionRunState.Service
+      const ready = yield* Deferred.make<void>()
+      const parentResult = Effect.succeed({ info: assistant, parts: [] })
+      const parent = yield* Effect.forkChild(state.ensureRunning(chat.id, parentResult,
+        Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))))
+      yield* Deferred.await(ready).pipe(Effect.timeout("3 seconds"))
+      yield* jobs.start({ id: "cleanup-failing-branch", type: "probe", metadata: { parentSessionId: chat.id },
+        run: Effect.never, onCleanup: () => Effect.die(new Error("PUBLIC_CANCEL_CLEANUP_FAILURE")),
+      })
+      yield* jobs.start({ id: "cleanup-sibling", type: "probe", metadata: { parentSessionId: chat.id }, run: Effect.never })
+      yield* jobs.start({ id: "cleanup-leaf", type: "probe", metadata: { parentSessionId: "cleanup-failing-branch" }, run: Effect.never })
+      const cancelled = yield* Effect.exit(state.cancel(chat.id))
+      expect(Exit.isFailure(cancelled)).toBe(true)
+      if (Exit.isFailure(cancelled)) expect(Cause.pretty(cancelled.cause)).toContain("PUBLIC_CANCEL_CLEANUP_FAILURE")
+      expect((yield* jobs.get("cleanup-sibling"))?.status).toBe("cancelled")
+      expect((yield* jobs.get("cleanup-leaf"))?.status).toBe("cancelled")
+      yield* Fiber.await(parent).pipe(Effect.timeout("3 seconds"))
+    }),
+  )
+
+  it.instance("parent cancellation reaches a live descendant through a completed intermediary", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const jobs = yield* BackgroundJob.Service
+      const sessions = yield* Session.Service
+      const state = yield* SessionRunState.Service
+      const entered = yield* Deferred.make<TaskAdmission.Admission>()
+      const middle = yield* sessions.create({ parentID: chat.id, title: "intermediary" })
+      const leaf = yield* sessions.create({ parentID: middle.id, title: "live leaf" })
+      const parentResult = Effect.succeed({ info: assistant, parts: [] })
+      const parent = yield* Effect.forkChild(state.ensureRunning(chat.id, parentResult, Effect.gen(function* () {
+        const admission = yield* TaskAdmission.Current
+        if (!admission) return yield* Effect.die("parent did not acquire admission")
+        yield* Deferred.succeed(entered, admission)
+        return yield* Effect.never
+      })))
+      const parentAdmission = yield* Deferred.await(entered).pipe(Effect.timeout("3 seconds"))
+      const ownedMiddle = yield* TaskAdmission.submission(middle.id, parentAdmission)
+      const middleRegistration = yield* Deferred.make<BackgroundJob.Registration>()
+      yield* parentAdmission.admit(jobs.start({
+        id: middle.id, type: "probe", metadata: { parentSessionId: chat.id, sessionId: middle.id },
+        onRegistered: (registration) => {
+          ownedMiddle.register(registration)
+          Deferred.doneUnsafe(middleRegistration, Exit.succeed(registration))
+        },
+        run: state.ensureRunning(middle.id, parentResult, Effect.gen(function* () {
+          const admission = yield* TaskAdmission.Current
+          if (!admission) return yield* Effect.die("middle did not acquire admission")
+          const ownedLeaf = yield* TaskAdmission.submission(leaf.id, admission)
+          yield* admission.admit(jobs.start({ id: leaf.id, type: "probe", metadata: { parentSessionId: middle.id },
+            run: Effect.never, onRegistered: ownedLeaf.register,
+          })).pipe(Effect.orDie)
+          return yield* parentResult
+        })).pipe(Effect.provideService(TaskAdmission.OwnedPrompt, ownedMiddle), Effect.as("completed")),
+      }))
+      const completed = yield* jobs.wait({ id: middle.id, timeout: 3000 })
+      expect(completed.info?.status).toBe("completed")
+      expect((yield* jobs.get(leaf.id))?.status).toBe("running")
+      yield* ownedMiddle.observe(yield* Deferred.await(middleRegistration)).pipe(Effect.timeout("3 seconds"))
+      // The active-ID fallback can no longer recover the middle's old edge.
+      yield* jobs.start({ id: middle.id, type: "unrelated replacement", run: Effect.never })
+      yield* state.cancelTask(chat.id).pipe(Effect.timeout("3 seconds"))
+      yield* Fiber.await(parent).pipe(Effect.timeout("3 seconds"))
+      expect((yield* jobs.get(leaf.id))?.status).toBe("cancelled")
+      expect((yield* jobs.get(middle.id))?.status).toBe("running")
+      yield* jobs.cancel(middle.id)
+    }),
+  )
+
+  it.instance("public cancellation reaches a live leaf after the parent and intermediary have completed", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const jobs = yield* BackgroundJob.Service
+      const sessions = yield* Session.Service
+      const state = yield* SessionRunState.Service
+      const scope = yield* Scope.Scope
+      const entered = yield* Deferred.make<TaskAdmission.Admission>()
+      const finishParent = yield* Deferred.make<void>()
+      const middle = yield* sessions.create({ parentID: chat.id, title: "intermediary" })
+      const leaf = yield* sessions.create({ parentID: middle.id, title: "live leaf" })
+      const parentResult = Effect.succeed({ info: assistant, parts: [] })
+      const parent = yield* Effect.forkChild(state.ensureRunning(chat.id, parentResult, Effect.gen(function* () {
+        const admission = yield* TaskAdmission.Current
+        if (!admission) return yield* Effect.die("parent did not acquire admission")
+        yield* Deferred.succeed(entered, admission)
+        yield* Deferred.await(finishParent)
+        return yield* parentResult
+      })))
+      const parentAdmission = yield* Deferred.await(entered).pipe(Effect.timeout("3 seconds"))
+      const ownedMiddle = yield* TaskAdmission.submission(middle.id, parentAdmission)
+      const middleRegistration = yield* Deferred.make<BackgroundJob.Registration>()
+      yield* parentAdmission.admit(jobs.start({
+        id: middle.id, type: "probe", metadata: { parentSessionId: chat.id, sessionId: middle.id },
+        onRegistered: (registration) => {
+          ownedMiddle.register(registration)
+          Deferred.doneUnsafe(middleRegistration, Exit.succeed(registration))
+        },
+        run: state.ensureRunning(middle.id, parentResult, Effect.gen(function* () {
+          const admission = yield* TaskAdmission.Current
+          if (!admission) return yield* Effect.die("middle did not acquire admission")
+          const ownedLeaf = yield* TaskAdmission.submission(leaf.id, admission)
+          const leafRegistration = yield* Deferred.make<BackgroundJob.Registration>()
+          yield* admission.admit(jobs.start({ id: leaf.id, type: "probe", metadata: { parentSessionId: middle.id },
+            run: Effect.never, onRegistered: (registration) => {
+              ownedLeaf.register(registration)
+              Deferred.doneUnsafe(leafRegistration, Exit.succeed(registration))
+            },
+          })).pipe(Effect.orDie)
+          yield* ownedLeaf.observe(yield* Deferred.await(leafRegistration)).pipe(Effect.forkIn(scope))
+          return yield* parentResult
+        })).pipe(Effect.provideService(TaskAdmission.OwnedPrompt, ownedMiddle), Effect.as("completed")),
+      }))
+      const completed = yield* jobs.wait({ id: middle.id, timeout: 3000 })
+      expect(completed.info?.status).toBe("completed")
+      expect((yield* jobs.get(leaf.id))?.status).toBe("running")
+      yield* ownedMiddle.observe(yield* Deferred.await(middleRegistration)).pipe(Effect.timeout("3 seconds"))
+      const historical = yield* sessions.create({ parentID: chat.id, title: "settled failure" })
+      const old = yield* TaskAdmission.submission(historical.id, parentAdmission)
+      const oldRegistration = yield* Deferred.make<BackgroundJob.Registration>()
+      yield* parentAdmission.admit(jobs.start({
+        id: historical.id, type: "probe", metadata: { parentSessionId: chat.id }, run: Effect.never,
+        onRegistered: (registration) => { old.register(registration); Deferred.doneUnsafe(oldRegistration, Exit.succeed(registration)) },
+        onCleanup: () => Effect.die("historical failure must not be rethrown by retired traversal"),
+      }))
+      expect(Exit.isFailure(yield* Effect.exit(jobs.cancel(historical.id)))).toBe(true)
+      yield* old.observe(yield* Deferred.await(oldRegistration))
+      yield* Deferred.succeed(finishParent, undefined)
+      yield* Fiber.join(parent).pipe(Effect.timeout("3 seconds"))
+      // No active parent admission remains, and the old middle edge is replaced.
+      yield* jobs.start({ id: middle.id, type: "unrelated replacement", run: Effect.never })
+      yield* state.cancel(chat.id).pipe(Effect.timeout("3 seconds"))
+      const leafStatus = (yield* jobs.get(leaf.id))?.status
+      const replacementStatus = (yield* jobs.get(middle.id))?.status
+      // Release fixture-owned jobs even when the observation is RED.
+      yield* jobs.cancel(leaf.id)
+      yield* jobs.cancel(middle.id)
+      expect(leafStatus).toBe("cancelled")
+      expect(replacementStatus).toBe("running")
+      yield* Effect.gen(function* () {
+        while (!parentAdmission.live.empty) yield* Effect.yieldNow
+      }).pipe(Effect.timeout("3 seconds"))
+    }),
+  )
+
+  it.instance("rechecks the TaskTool lease after permission returns to a sealed parent run", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const jobs = yield* BackgroundJob.Service
+      const state = yield* SessionRunState.Service
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const askEntered = yield* Deferred.make<void>()
+      const allowAsk = yield* Deferred.make<void>()
+      const cleanupEntered = yield* Deferred.make<void>()
+      const allowCleanup = yield* Deferred.make<void>()
+      const result = yield* Deferred.make<Exit.Exit<unknown, unknown>>()
+      const parentResult = Effect.succeed({ info: assistant, parts: [] })
+      let prompts = 0
+      const task = def.execute({ description: "after permission", prompt: "inspect test", subagent_type: "general" }, {
+        sessionID: chat.id, messageID: assistant.id, agent: "build", abort: new AbortController().signal,
+        extra: { promptOps: stubOps({ onPrompt: () => { prompts++ } }) },
+        messages: [], metadata: () => Effect.void,
+        ask: () => Deferred.succeed(askEntered, undefined).pipe(Effect.andThen(Deferred.await(allowAsk))),
+      })
+      yield* jobs.start({
+        id: "probe-before-permission-released", type: "probe", metadata: { parentSessionId: chat.id }, run: Effect.never,
+        onCleanup: () => Deferred.succeed(cleanupEntered, undefined).pipe(Effect.andThen(Deferred.await(allowCleanup))),
+      })
+      const parent = yield* Effect.forkChild(state.ensureRunning(chat.id, parentResult, Effect.gen(function* () {
+        yield* Deferred.succeed(result, yield* Effect.exit(task))
+        return yield* Effect.never
+      })))
+      yield* Deferred.await(askEntered).pipe(Effect.timeout("3 seconds"))
+      const cancel = yield* Effect.forkChild(state.cancelTask(chat.id), { startImmediately: true })
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(cleanupEntered).pipe(Effect.timeout("3 seconds"))
+        yield* Deferred.succeed(allowAsk, undefined)
+        const exit = yield* Deferred.await(result).pipe(Effect.timeout("3 seconds"))
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("TaskAdmissionClosed")
+        expect((yield* jobs.list()).map(job => job.id)).toEqual(["probe-before-permission-released"])
+        expect(prompts).toBe(0)
+      }).pipe(Effect.ensuring(Deferred.succeed(allowCleanup, undefined)))
+      yield* Fiber.join(cancel).pipe(Effect.timeout("3 seconds"))
+      yield* Fiber.await(parent).pipe(Effect.timeout("3 seconds"))
+    }),
+  )
+
+  for (const exiting of [false, true]) {
+    it.instance(`includes a leased registration in cancellation${exiting ? " while the parent is draining on exit" : ""}`, () =>
+      Effect.gen(function* () {
+        const { chat, assistant } = yield* seed()
+        const jobs = yield* BackgroundJob.Service
+        const state = yield* SessionRunState.Service
+        const owned = yield* Deferred.make<TaskAdmission.Admission>()
+        const finishParent = yield* Deferred.make<void>()
+        const leased = yield* Deferred.make<void>()
+        const allowRegister = yield* Deferred.make<void>()
+        const parentResult = Effect.succeed({ info: assistant, parts: [] })
+        const childID = "probe-held-registration"
+        const parent = yield* Effect.forkChild(state.ensureRunning(chat.id, parentResult, Effect.gen(function* () {
+          const admission = yield* TaskAdmission.Current
+          if (!admission) throw new Error("test parent has no run admission")
+          yield* Deferred.succeed(owned, admission)
+          yield* Deferred.await(finishParent)
+          return yield* parentResult
+        })))
+        const admission = yield* Deferred.await(owned).pipe(Effect.timeout("3 seconds"))
+        // Like the tool callback's captured reference, this lease is not a
+        // structured child of the runner work that can exit independently.
+        const registered = yield* Effect.forkChild(admission.admit(Effect.gen(function* () {
+          yield* Deferred.succeed(leased, undefined)
+          yield* Deferred.await(allowRegister)
+          return yield* jobs.start({ id: childID, type: "probe", metadata: { parentSessionId: chat.id }, run: Effect.never })
+        })))
+        yield* Deferred.await(leased).pipe(Effect.timeout("3 seconds"))
+        const closed = Effect.gen(function* () {
+          while (Exit.isSuccess(yield* Effect.exit(admission.check))) yield* Effect.yieldNow
+        }).pipe(Effect.timeout("3 seconds"))
+        if (exiting) {
+          yield* Deferred.succeed(finishParent, undefined)
+          yield* closed
+        }
+        const cancel = yield* Effect.forkChild(state.cancelTask(chat.id), { startImmediately: true })
+        yield* Effect.gen(function* () {
+          yield* closed
+          expect(yield* jobs.get(childID)).toBeUndefined()
+        }).pipe(Effect.ensuring(Deferred.succeed(allowRegister, undefined)))
+        yield* Fiber.join(registered).pipe(Effect.timeout("3 seconds"))
+        yield* Fiber.join(cancel).pipe(Effect.timeout("3 seconds"))
+        yield* Fiber.await(parent).pipe(Effect.timeout("3 seconds"))
+        expect((yield* jobs.get(childID))?.status).toBe("cancelled")
+      }),
+    )
+  }
+
+  it.instance("retains an explicit Runner teardown failure in the owning Job cleanup", () =>
+    Effect.gen(function* () {
+      const jobs = yield* BackgroundJob.Service
+      const scope = yield* Scope.Scope
+      const entered = yield* Deferred.make<void>()
+      const failure = new Error("runner-owned idle cleanup failed")
+      const runner = Runner.make<string>(scope, { onIdle: Effect.die(failure) })
+      const job = yield* jobs.start({
+        type: "test runner cleanup",
+        run: runner.ensureRunning(Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))),
+        onCleanup: () => runner.cancel,
+      })
+      yield* Deferred.await(entered).pipe(Effect.timeout("3 seconds"))
+      const cancel = yield* Effect.exit(jobs.cancel(job.id).pipe(Effect.timeout("3 seconds")))
+      expect(Exit.isFailure(cancel)).toBe(true)
+      if (Exit.isFailure(cancel)) {
+        const error = Cause.squash(cancel.cause)
+        expect(error).toBeInstanceOf(AggregateError)
+        if (error instanceof AggregateError) expect(error.errors.map(String)).toContain(String(failure))
+      }
+      const restarted = yield* Effect.exit(jobs.start({ id: job.id, type: "test runner cleanup", run: Effect.succeed("wrong") }))
+      expect(Exit.isFailure(restarted)).toBe(true)
+      if (Exit.isFailure(restarted)) expect(Cause.pretty(restarted.cause)).toContain("restart is blocked")
     }),
   )
 
@@ -1133,6 +1569,8 @@ describe("tool.task", () => {
           const body = JSON.parse(String(options?.body))
           expect(body.model).toBe("jev-latest")
           expect(body.state.subagent_role).toBe("general")
+          expect(body.state).not.toHaveProperty("candidates")
+          expect(body.questions.model_route.criteria["openai-llm/router-test-model:high"]).toContain("75,80,70")
           expect(Object.keys(body.questions.model_route.criteria)).toContain("openai-llm/router-test-model:high")
           return new Response(JSON.stringify({
             answers: { model_route: { type: "choice", choice: selection } },
@@ -1173,16 +1611,66 @@ describe("tool.task", () => {
             id: "router-test-model",
             variant: "high",
           })
+          expect(child?.metadata?.task_model_router).toBe(true)
 
+          const generation = yield* InstanceState.generation
+          const routerConfig = { enabled: true }
+          TaskRouterRuntime.set(generation, routerConfig, false)
+          try {
+            // A marked routed session stays pinned while routing is turned off.
+            yield* run(child!.id)
+            expect(calls).toBe(1)
+            expect(promptInput?.variant).toBe("high")
+
+            // Sessions created before the marker existed retain their saved model
+            // without being misreported as newly routed sessions.
+            const legacy = yield* sessions.create({
+              parentID: chat.id, agent: "general",
+              model: { providerID: ProviderV2.ID.make("openai-llm"), id: ModelV2.ID.make("router-test-model"), variant: "high" },
+            })
+            const resumedLegacy = yield* run(legacy.id)
+            expect(resumedLegacy.metadata).not.toHaveProperty("routerBackend")
+            expect(promptInput?.variant).toBe("high")
+            expect(calls).toBe(1)
+            yield* sessions.remove(legacy.id)
+          } finally {
+            TaskRouterRuntime.reset(generation, routerConfig)
+          }
           yield* run(child!.id)
           expect(calls).toBe(1)
-          expect(promptInput?.variant).toBe("high")
           expect((yield* sessions.children(chat.id))).toHaveLength(1)
+
+          // Router is enabled, but an unmarked pre-router child is not retroactively routed.
+          const unmarked = yield* sessions.create({
+            parentID: chat.id,
+            agent: "general",
+            model: {
+              providerID: ProviderV2.ID.make("openai-llm"),
+              id: ModelV2.ID.make("router-test-model"),
+              variant: "high",
+            },
+          })
+          const resumedUnmarked = yield* run(unmarked.id)
+          expect(resumedUnmarked.metadata).not.toHaveProperty("routerBackend")
+          expect(promptInput?.variant).toBe("high")
+          expect(calls).toBe(1)
+          yield* sessions.remove(unmarked.id)
 
           selection = "openai-llm/unapproved-model:high"
           const failed = yield* run().pipe(Effect.exit)
           expect(Exit.isFailure(failed)).toBe(true)
           expect(calls).toBe(2)
+          expect((yield* sessions.children(chat.id))).toHaveLength(1)
+
+          selection = "no_qualified_candidate"
+          promptInput = undefined
+          const refusal = yield* run().pipe(Effect.exit)
+          expect(Exit.isFailure(refusal)).toBe(true)
+          if (Exit.isFailure(refusal)) {
+            expect(Cause.pretty(refusal.cause)).toContain("Task router found no qualified candidate; task not started")
+          }
+          expect(calls).toBe(3)
+          expect(promptInput).toBeUndefined()
           expect((yield* sessions.children(chat.id))).toHaveLength(1)
 
           // A matching parent/role alone must not authorize a disallowed resume model.
@@ -1194,10 +1682,11 @@ describe("tool.task", () => {
               id: ModelV2.ID.make("unapproved-model"),
               variant: "high",
             },
+            metadata: { task_model_router: true },
           })
           const rejected = yield* run(disallowed.id).pipe(Effect.exit)
           expect(Exit.isFailure(rejected)).toBe(true)
-          expect(calls).toBe(2)
+          expect(calls).toBe(3)
         } finally {
           globalThis.fetch = originalFetch
           if (originalAuthContent === undefined) delete process.env.OPENCODE_AUTH_CONTENT
@@ -1240,6 +1729,9 @@ describe("tool.task", () => {
             model: "decision-llm/jev-latest",
             allow: ["openai-llm/router-test-model:high"],
             exclude: [],
+            minimum_quality_model: "openai-llm/router-reference-model:max",
+            quality_dimensions: ["coding", "reasoning", "agentic"],
+            metadata_file: new URL("../fixture/router-synthetic-metadata.json", import.meta.url).pathname,
           },
         },
       },

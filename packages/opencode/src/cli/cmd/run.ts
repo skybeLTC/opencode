@@ -269,6 +269,12 @@ export const RunCommand = effectCmd({
     const agentSvc = yield* Agent.Service
     const flags = yield* RuntimeFlags.Service
     const localInstance = yield* InstanceRef
+    if (localInstance && !args.attach && args.format !== "json") {
+      const { TaskRouterCatalog } = yield* Effect.promise(() => import("@/tool/task-router-catalog"))
+      const catalog = yield* TaskRouterCatalog.Service
+      const report = TaskRouterCatalog.report(yield* catalog.current())
+      if (report) process.stderr.write(`${report}\n`)
+    }
     yield* Effect.promise(async () => {
       const rawMessage = [...args.message, ...(args["--"] || [])].join(" ")
       const interactive = args.mini

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "models": {
+    "openai-llm/router-test-model": {
+      "pricing": { "input": 1, "output": 2, "source": "synthetic fixture", "observed_on": "2026-11-25" }
+    },
+    "openai-llm/router-test-model:high": {
+      "quality": { "coding": 75, "reasoning": 80, "agentic": 70 }
+    },
+    "openai-llm/router-reference-model:max": {
+      "quality": { "coding": 74, "reasoning": 79, "agentic": 69 }
+    }
+  }
+}
