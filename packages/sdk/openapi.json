@@ -21599,6 +21599,35 @@
                   "type": "string"
                 }
               },
+              "task_model_router": {
+                "type": "object",
+                "properties": {
+                  "backend": {
+                    "type": "string",
+                    "enum": ["jev", "chat"]
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "allow": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "exclude": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "metadata_file": {
+                    "type": "string"
+                  }
+                },
+                "required": ["backend", "model", "allow"],
+                "additionalProperties": false
+              },
               "continue_loop_on_deny": {
                 "type": "boolean"
               },
@@ -21625,6 +21654,9 @@
             "type": "string"
           },
           "providerID": {
+            "type": "string"
+          },
+          "baseProviderID": {
             "type": "string"
           },
           "api": {
@@ -21890,6 +21922,9 @@
         "type": "object",
         "properties": {
           "id": {
+            "type": "string"
+          },
+          "baseProviderID": {
             "type": "string"
           },
           "name": {

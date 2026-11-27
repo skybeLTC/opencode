@@ -2360,6 +2360,94 @@ it.effect("plugin config providers persist after instance dispose", () =>
 )
 
 it.instance(
+  "getSmallModel preserves plugin model identity and optional base provider",
+  Effect.gen(function* () {
+    const instance = yield* TestInstance
+    const configDir = path.join(instance.directory, ".opencode")
+    const root = path.join(configDir, "plugin")
+    yield* Effect.promise(() => mkdir(root, { recursive: true }))
+    yield* Effect.promise(() => markPluginDependenciesReady(configDir))
+    yield* Effect.promise(() =>
+      Bun.write(
+        path.join(root, "small-model-identity.ts"),
+        [
+          "export default {",
+          '  id: "demo.small-model-identity",',
+          "  server: async () => ({",
+          '    "experimental.provider.small_model": async ({ provider }, output) => {',
+          '      if (provider.id === "sdk-small-alias") {',
+          '        const model = provider.models["claude-sonnet-4-6"]',
+          "        output.model = {",
+          "          ...model,",
+          '          id: "utility-outside-picker",',
+          '          providerID: "sdk-small-other",',
+          '          api: { ...model.api, fixtureMarker: "kept" },',
+          '          options: { ...model.options, fixtureMarker: "kept" },',
+          "        }",
+          "      }",
+          '      if (provider.id === "sdk-small-other") {',
+          '        const { baseProviderID, ...model } = provider.models["custom-openai"]',
+          "        output.model = model",
+          "      }",
+          "    },",
+          "  }),",
+          "}",
+          "",
+        ].join("\n"),
+      ),
+    )
+
+    const alias = ProviderV2.ID.make("sdk-small-alias")
+    const other = ProviderV2.ID.make("sdk-small-other")
+    const providers = yield* list
+    expect(providers[alias].models["claude-sonnet-4-6"].baseProviderID).toBe(ProviderV2.ID.anthropic)
+    expect(providers[other].baseProviderID).toBe(ProviderV2.ID.anthropic)
+    expect(providers[other].models["custom-openai"].baseProviderID).toBeUndefined()
+    expect(providers[other].models["utility-outside-picker"]).toBeUndefined()
+
+    const inherited = yield* Provider.use.getSmallModel(alias)
+    expect(inherited).toMatchObject({
+      id: "utility-outside-picker",
+      providerID: other,
+      baseProviderID: ProviderV2.ID.anthropic,
+      api: { fixtureMarker: "kept" },
+      options: { fixtureMarker: "kept" },
+    })
+
+    const overridden = yield* Provider.use.getSmallModel(other)
+    expect(overridden).toMatchObject({
+      id: "custom-openai",
+      providerID: other,
+      api: { npm: "@ai-sdk/openai-compatible" },
+    })
+    expect(overridden?.baseProviderID).toBeUndefined()
+    expect(Object.hasOwn(overridden ?? {}, "baseProviderID")).toBe(false)
+  }),
+  {
+    config: {
+      enabled_providers: ["sdk-small-alias", "sdk-small-other"],
+      provider: {
+        "sdk-small-alias": {
+          npm: "@ai-sdk/anthropic",
+          options: { apiKey: "fixture-key" },
+          whitelist: ["claude-sonnet-4-6"],
+        },
+        "sdk-small-other": {
+          npm: "@ai-sdk/anthropic",
+          options: { apiKey: "fixture-key" },
+          models: {
+            "custom-openai": {
+              provider: { npm: "@ai-sdk/openai-compatible" },
+              limit: { context: 8192, output: 2048 },
+            },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "plugin config enabled and disabled providers are honored",
   Effect.gen(function* () {
     const instance = yield* TestInstance

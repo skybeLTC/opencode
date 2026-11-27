@@ -2043,6 +2043,13 @@ export type Config = {
     batch_tool?: boolean
     openTelemetry?: boolean
     primary_tools?: Array<string>
+    task_model_router?: {
+      backend: "jev" | "chat"
+      model: string
+      allow: Array<string>
+      exclude?: Array<string>
+      metadata_file?: string
+    }
     continue_loop_on_deny?: boolean
     mcp_timeout?: number
     policies?: Array<ConfigV2ExperimentalPolicy>
@@ -2052,6 +2059,7 @@ export type Config = {
 export type Model = {
   id: string
   providerID: string
+  baseProviderID?: string
   api: {
     id: string
     url: string
@@ -2134,6 +2142,7 @@ export type Model = {
 
 export type Provider = {
   id: string
+  baseProviderID?: string
   name: string
   source: "env" | "config" | "custom" | "api"
   env: Array<string>

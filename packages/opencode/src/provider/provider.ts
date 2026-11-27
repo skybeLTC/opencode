@@ -2095,10 +2095,12 @@ const layer = Layer.effect(
         { model: undefined },
       )
       if (experimental.model) {
+        const { baseProviderID, ...model } = experimental.model
         return {
-          ...experimental.model,
-          id: ModelV2.ID.make(experimental.model.id),
-          providerID: ProviderV2.ID.make(experimental.model.providerID),
+          ...model,
+          id: ModelV2.ID.make(model.id),
+          providerID: ProviderV2.ID.make(model.providerID),
+          ...(baseProviderID === undefined ? {} : { baseProviderID: ProviderV2.ID.make(baseProviderID) }),
         }
       }
 
