@@ -12,8 +12,8 @@
 ## 資料來源與轉換
 
 1. 在各端取得 `provider.list()` 與 `allow/exclude` 展開後的完整 `provider/model:variant` 清單。公開 benchmark 不能證明本端實際存在某個 variant。
-2. 選用同一版 Artificial Analysis **Intelligence Index v5.0.1** 的公開分數。Index 的 Knowledge Work、Coding、Science、General 各占 25%。完整來源與版本說明見 [Artificial Analysis v5 公告](https://artificialanalysis.ai/articles/artificial-analysis-intelligence-index-v5/) 及 [模型頁面](https://artificialanalysis.ai/models/gpt-6-luna)。
-3. 優先直接對照相同模型、snapshot 與 reasoning effort。也可在資料維護階段用可比較的錨點合理推估，例如同模型兩個已知 effort 之間的 variant。記錄來源、理由及不確定性，清楚標為推估，不冒充 benchmark。不要把 `none` 當成 `non-reasoning`，也不要把其他 snapshot 的分數直接搬用。無可信依據就保留缺分；不要求額外 Gateway 身分探測。
+2. 在各端選用同一版 Artificial Analysis **Intelligence Index** 的公開分數。實際版本、觀察日期及來源由該端能力參考資料與 provenance 持有；版本更新時重新取得基準及候選分數，不混用不同版本。完整來源與版本說明見 [Artificial Analysis v5 公告](https://artificialanalysis.ai/articles/artificial-analysis-intelligence-index-v5/) 及 [模型頁面](https://artificialanalysis.ai/models/gpt-6-luna)。
+3. 優先直接對照相同模型、snapshot 與 reasoning effort。也可在資料維護階段用可比較的錨點合理推估，例如同模型兩個已知 effort 之間的 variant。記錄來源、理由及不確定性，清楚標為推估，不冒充 benchmark。確認 `none` 與公開 non-reasoning 的行為對應；對應尚未確認時只能作為明確標記的轉用推估。其他 snapshot、deployment 或相近模型的分數也可作為有理由的推估來源，不得宣稱為本端實測。Gateway 未宣告 effort 不足以證明該 effort 不可用；能力推估與實際 API 相容性分開記錄。無可信依據時維持缺分並回報；runtime 不補分。
 4. 直接對應時原樣採用公開 Index 作為 `quality.overall`，不另做正規化。其他選定維度須有各自的可比較來源及完整對照，不能從 overall 分數拆出。
 5. 將各候選的評分寫於 `models["provider/model:variant"].quality.overall`。不得把 base-model 分數複製到多個 variant；每個 variant 要有對應的可信分數。
 6. 使用本端參考價格（USD／百萬 tokens，`input`、`output`、可選 `cached_input`）。Work 使用公司提供的價格；Home 使用訂閱時可用公開 API 價格作相對參考，不代表訂閱扣款。兩端價格不互相帶入。
