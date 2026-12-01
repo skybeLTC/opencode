@@ -1,4 +1,5 @@
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
+import { MAX_STEPS_PROMPT } from "@opencode-ai/core/session/runner/max-steps"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -2273,6 +2274,48 @@ noLLMServer.instance(
     }),
   { git: true, config: cfg },
 )
+
+// Regression: the final allowed provider turn must not request assistant prefill.
+
+for (const steps of [1, 2]) {
+  it.instance(`step-limit boundary after ${steps - 1} tool turns`, () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        agent: { build: { model: "test/test-model", steps } },
+      }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({
+        title: "Step boundary",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      if (steps === 2) {
+        yield* writeText(path.join(dir, "step-boundary-probe.txt"), "fixture")
+        yield* llm.tool("glob", { pattern: "**/*.txt" })
+      }
+      yield* llm.text("boundary summary")
+      const result = yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        parts: [{ type: "text", text: "Inspect the fixture and summarize." }],
+      })
+      expect(result.info.role).toBe("assistant")
+      expect(result.parts.some((part) => part.type === "text" && part.text === "boundary summary")).toBe(true)
+      const inputs = yield* llm.inputs
+      expect(inputs).toHaveLength(steps)
+      const messages = inputs.at(-1)?.messages
+      if (!Array.isArray(messages)) throw new Error("expected LLM messages")
+      expect(messages.at(-1)).toMatchObject({ role: "user", content: MAX_STEPS_PROMPT })
+      expect(JSON.stringify(inputs.slice(0, -1))).not.toContain("CRITICAL - MAXIMUM STEPS REACHED")
+      if (steps === 2) {
+        expect(messages.some((message) =>
+          message.role === "tool" && JSON.stringify(message).includes("step-boundary-probe.txt"),
+        )).toBe(true)
+      }
+    }),
+  )
+}
 
 // Regression: empty assistant turn loop
 

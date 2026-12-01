@@ -3061,6 +3061,38 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
+  it.effect("uses a user reminder on an agent's initial final step", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const agents = yield* AgentV2.Service
+      yield* agents.transform((editor) =>
+        editor.update(AgentV2.ID.make("build"), (agent) => {
+          agent.steps = 1
+        }),
+      )
+      const session = yield* SessionV2.Service
+      yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Finish immediately" }), resume: false })
+
+      requests.length = 0
+      const fixture = fragmentFixture("text", "text-step-limit", ["Boundary summary"])
+      response = fixture.completeEvents
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.toolChoice).toMatchObject({ type: "none" })
+      expect(requests[0]?.tools).toEqual([])
+      expect(requests[0]?.messages.map((message) => message.role)).toEqual(["user", "user"])
+      expect(requests[0]?.messages.at(-1)).toMatchObject({
+        role: "user",
+        content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
+      })
+      expect(yield* session.context(sessionID)).toMatchObject([
+        { type: "user", text: "Finish immediately" },
+        fixture.expectedAssistant,
+      ])
+    }),
+  )
+
   it.effect("forces a text response on an agent's configured final step", () =>
     Effect.gen(function* () {
       yield* setup
@@ -3096,8 +3128,14 @@ describe("SessionRunnerLLM", () => {
       expect(requests[0]?.toolChoice).toBeUndefined()
       expect(requests[1]?.toolChoice).toMatchObject({ type: "none" })
       expect(requests[1]?.tools).toEqual([])
+      expect(JSON.stringify(requests[0]?.messages)).not.toContain("MAXIMUM STEPS REACHED")
+      expect(requests[1]?.messages.map((message) => message.role)).toEqual(["user", "assistant", "tool", "user"])
+      expect(requests[1]?.messages[2]?.content).toMatchObject([
+        { type: "tool-result", id: "call-terminal", name: "echo" },
+      ])
+      expect(JSON.stringify(requests[1]?.messages[2]?.content)).toContain("done")
       expect(requests[1]?.messages.at(-1)).toMatchObject({
-        role: "assistant",
+        role: "user",
         content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
       })
       expect(executions).toEqual(["done"])
