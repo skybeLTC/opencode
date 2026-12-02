@@ -2049,6 +2049,7 @@ export type Config = {
       model: string
       allow: Array<string>
       exclude?: Array<string>
+      exclude_subagents?: Array<string>
       metadata_file: string
       minimum_quality_model: string
       quality_dimensions: Array<"overall" | "coding" | "repository" | "reasoning" | "agentic">

@@ -21785,6 +21785,12 @@
                       "type": "string"
                     }
                   },
+                  "exclude_subagents": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
                   "metadata_file": {
                     "type": "string"
                   },

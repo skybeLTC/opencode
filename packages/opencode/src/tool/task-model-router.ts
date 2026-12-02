@@ -20,6 +20,7 @@ export type Config = {
   model: string
   allow: string[]
   exclude?: string[]
+  exclude_subagents?: string[]
   metadata_file?: string
   minimum_quality_model: string
   quality_dimensions: QualityDimension[]

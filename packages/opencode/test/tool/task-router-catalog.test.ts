@@ -24,7 +24,7 @@ test("instance boot builds and reports one candidate list; reload reads new meta
   const inventory = { "synthetic-llm": { models: { model } } } as unknown as Record<string, Provider.Info>
   const router: NonNullable<NonNullable<ConfigV1.Info["experimental"]>["task_model_router"]> = {
     enabled: false, backend: "jev", model: "decision/jev-latest", allow: ["synthetic-llm/model"],
-    exclude: ["synthetic-llm/model:max"], metadata_file: metadata,
+    exclude: ["synthetic-llm/model:max"], exclude_subagents: ["custom-worker"], metadata_file: metadata,
     minimum_quality_model: "synthetic-llm/baseline:high", quality_dimensions: ["overall"],
   }
   const fixture = (basePricing: boolean, baseline = true) => JSON.stringify({ schema_version: 1, models: {
@@ -53,6 +53,7 @@ test("instance boot builds and reports one candidate list; reload reads new meta
         expect(initialized.status).toBe("ready")
         if (initialized.status !== "ready") throw new Error("missing ready catalog")
         expect(initialized.eligible.map((item) => item.id)).toEqual(["synthetic-llm/model:high"])
+        expect(initialized.snapshot.config.exclude_subagents).toEqual(["custom-worker"])
         expect(TaskRouterCatalog.report(initialized)).toContain('"synthetic-llm/model:low": missing pricing=none; missing quality=overall')
         expect(TaskRouterCatalog.report(initialized)).not.toContain(":max")
         yield* Effect.promise(() => writeFile(metadata, fixture(false)))

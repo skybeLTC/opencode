@@ -1,10 +1,11 @@
 # Task Model Router：模型能力資料與決策契約
 
-此文件是 OpenCode Task Model Router 的維護文件，說明候選模型、能力評分、費用資料如何形成 runtime metadata。執行時契約以 `packages/core/src/v1/config/config.ts` 與 `packages/opencode/src/tool/task-model-router.ts` 為準。歷史的 R8.27／R8.29 測試產物不是現行設定。
+此文件是 OpenCode Task Model Router 的維護文件，說明候選模型、能力評分、費用資料如何形成 runtime metadata。執行時契約以 `packages/core/src/v1/config/config.ts`、`packages/opencode/src/tool/task.ts` 與 `packages/opencode/src/tool/task-model-router.ts` 為準。歷史的 R8.27／R8.29 測試產物不是現行設定。
 
 ## 適用範圍
 
-- 只處理新 Task 的模型與 variant 選擇，不涉及 Context Compaction。
+- Router 啟用時，預設對透過 Task tool 新建的所有非 primary Agent 工作選擇模型與 variant，不涉及 Context Compaction。Agent 的 role、權限及執行步數不由 Router 決定。
+- `experimental.task_model_router.exclude_subagents` 接受完整 Agent 名稱的陣列；省略或 `[]` 代表不排除任何 Subagent。命中的新 Task 使用既有固定選模方式；不支援 wildcard。此欄位不改變 Agent 權限，也不解除既有 routed Session 的 model/variant pin。Primary Agent 不納入新 Task 選模。
 - `experimental.task_model_router.allow` 與 `exclude` 是候選範圍的設定權威。工作環境可設定 `allow: ["*-llm/*"]`，但程式不可將 `*-llm` 寫死。
 - Work 使用 `backend: "jev"`（JEV Choice API）；Home 使用 `backend: "chat"`（`openai/gpt-6-luna:max`）。兩端各自維護 Config、Provider、allow/exclude 與 metadata，不共用私有輸入。
 - 決策模型 `openai/gpt-6-luna:max` 與候選評分基準 `openai-llm/gpt-6-luna:max` 是不同的 provider 識別字。`minimum_quality_model` 必須等於 metadata 中的實際 key。
@@ -48,7 +49,7 @@ Runtime 不補分，不能將缺分視為零，也不要求 JEV 或 Chat 推估�
 
 `task_model_router.enabled` 在 Router 區塊存在時預設開啟；缺少 Router 區塊不能由 Runtime 強行啟用。HTTP 的 `/experimental/task-router` runtime override 僅影響本 server 內目前的 Instance generation，並且不寫回 `opencode.jsonc`。同一 directory 的新 generation 使用 config default；已關閉的 generation 不得修改新 generation 的 override。關閉後的新 Task 按原本 Task 方式執行。
 
-新版 Router Child Session 透過 `session.metadata.task_model_router === true` 明確標記；其 Resume 仍使用原有模型與 variant，不重新呼叫決策模型。R8.23 舊 Session 只有 `session.model`，沒有此標記：無論 Router 目前啟用或關閉，未標記的既有 Session 均沿用已保存的模型與 variant，不把既有 Session 重新視為新的 Router 選擇；也不從此欄位獨立證明其來源或回填 Router 標記。舊 Session 的實際相容性仍需 Work 測試。
+新版 Router Child Session 透過 `session.metadata.task_model_router === true` 明確標記；其 Resume 仍使用原有模型與 variant，不重新呼叫決策模型。R8.23 舊 Session 只有 `session.model`，沒有此標記：無論 Router 目前啟用或關閉，未標記的既有 Session 均沿用已保存的模型與 variant，不把既有 Session 重新視為新的 Router 選擇；也不從此欄位獨立證明其來源或回填 Router 標記。上述 Resume 契約仍要求原 Agent 存在且符合既有權限與模型檢查。若設定移除原 Agent，使用該 Agent 名稱 Resume 會明確失敗，不自動重新分派角色；Session 歷史不因此刪除。
 
 ## 驗證與部署界線
 

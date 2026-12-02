@@ -1539,202 +1539,258 @@ describe("tool.task", () => {
     }),
   )
 
-  it.instance(
-    "routes new tasks, pins the model on resume, and rejects an invalid Jev choice",
-    () =>
-      Effect.gen(function* () {
-        const sessions = yield* Session.Service
-        const { chat, assistant } = yield* seed()
-        const tool = yield* TaskTool
-        let promptInput: SessionPrompt.PromptInput | undefined
-        const promptOps = stubOps({ onPrompt: (input) => (promptInput = input) })
-        const originalFetch = globalThis.fetch
-        const originalAuthContent = process.env.OPENCODE_AUTH_CONTENT
-        let calls = 0
-        let selection = "openai-llm/router-test-model:high"
+  for (const excludeSubagents of [undefined, [], ["excluded-worker"], ["excluded-worker*"]]) {
+    it.instance(
+      `routes new tasks, pins the model on resume, and rejects an invalid Jev choice (exclude_subagents=${JSON.stringify(excludeSubagents)})`,
+      () =>
+        Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const { chat, assistant } = yield* seed()
+          const tool = yield* TaskTool
+          let promptInput: SessionPrompt.PromptInput | undefined
+          const lastPrompt = () => promptInput
+          const promptOps = stubOps({ onPrompt: (input) => (promptInput = input) })
+          const originalFetch = globalThis.fetch
+          const originalAuthContent = process.env.OPENCODE_AUTH_CONTENT
+          let expectedRole = "general"
+          let calls = 0
+          let selection = "openai-llm/router-test-model:high"
 
-        process.env.OPENCODE_AUTH_CONTENT = JSON.stringify({
-          "decision-llm": { type: "api", key: "synthetic-test-key" },
-          "openai-llm": { type: "api", key: "synthetic-test-key" },
-        })
-
-
-        try {
-          const def = yield* tool.init()
-        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], options?: Parameters<typeof fetch>[1]): Promise<Response> => {
-          calls++
-          expect(String(url)).toBe("https://router-test.invalid/v1/systemone")
-          expect(options?.method).toBe("POST")
-          expect(new Headers(options?.headers).get("Authorization")).toBe("Bearer synthetic-test-key")
-          const body = JSON.parse(String(options?.body))
-          expect(body.model).toBe("jev-latest")
-          expect(body.state.subagent_role).toBe("general")
-          expect(body.state).not.toHaveProperty("candidates")
-          expect(body.questions.model_route.criteria["openai-llm/router-test-model:high"]).toContain("75,80,70")
-          expect(Object.keys(body.questions.model_route.criteria)).toContain("openai-llm/router-test-model:high")
-          return new Response(JSON.stringify({
-            answers: { model_route: { type: "choice", choice: selection } },
-          }), { status: 200, headers: { "Content-Type": "application/json" } })
-        }) as typeof fetch
-          const run = (taskId?: string) => def.execute(
-          {
-            description: "inspect synthetic source",
-            prompt: "Read a synthetic module without changing files",
-            subagent_type: "general",
-            ...(taskId ? { task_id: taskId } : {}),
-          },
-          {
-            sessionID: chat.id,
-            messageID: assistant.id,
-            agent: "build",
-            abort: new AbortController().signal,
-            extra: { promptOps },
-            messages: [],
-            metadata: () => Effect.void,
-            ask: () => Effect.void,
-          },
-        )
-
-          const first = yield* run()
-          expect(calls).toBe(1)
-          expect(first.metadata.routerBackend).toBe("jev")
-          expect(first.metadata.variant).toBe("high")
-          expect(promptInput?.model).toEqual({
-            providerID: ProviderV2.ID.make("openai-llm"),
-            modelID: ModelV2.ID.make("router-test-model"),
+          process.env.OPENCODE_AUTH_CONTENT = JSON.stringify({
+            "decision-llm": { type: "api", key: "synthetic-test-key" },
+            "openai-llm": { type: "api", key: "synthetic-test-key" },
           })
-          expect(promptInput?.variant).toBe("high")
-          const child = (yield* sessions.children(chat.id))[0]
-          expect(child?.id).toBe(first.metadata.sessionId)
-          expect(child?.model).toMatchObject({
-            providerID: "openai-llm",
-            id: "router-test-model",
-            variant: "high",
-          })
-          expect(child?.metadata?.task_model_router).toBe(true)
 
-          const generation = yield* InstanceState.generation
-          const routerConfig = { enabled: true }
-          TaskRouterRuntime.set(generation, routerConfig, false)
           try {
-            // A marked routed session stays pinned while routing is turned off.
+            const def = yield* tool.init()
+            globalThis.fetch = (async (url: Parameters<typeof fetch>[0], options?: Parameters<typeof fetch>[1]): Promise<Response> => {
+              calls++
+              expect(String(url)).toBe("https://router-test.invalid/v1/systemone")
+              expect(options?.method).toBe("POST")
+              expect(new Headers(options?.headers).get("Authorization")).toBe("Bearer synthetic-test-key")
+              const body = JSON.parse(String(options?.body))
+              expect(body.model).toBe("jev-latest")
+              expect(body.state.subagent_role).toBe(expectedRole)
+              expect(body.state).not.toHaveProperty("candidates")
+              expect(body.questions.model_route.criteria["openai-llm/router-test-model:high"]).toContain("75,80,70")
+              expect(Object.keys(body.questions.model_route.criteria)).toContain("openai-llm/router-test-model:high")
+              return new Response(JSON.stringify({
+                answers: { model_route: { type: "choice", choice: selection } },
+              }), { status: 200, headers: { "Content-Type": "application/json" } })
+            }) as typeof fetch
+            const run = (taskId?: string, role = "general") => def.execute(
+              {
+                description: "inspect synthetic source",
+                prompt: "Read a synthetic module without changing files",
+                subagent_type: role,
+                ...(taskId ? { task_id: taskId } : {}),
+              },
+              {
+                sessionID: chat.id,
+                messageID: assistant.id,
+                agent: "build",
+                abort: new AbortController().signal,
+                extra: { promptOps },
+                messages: [],
+                metadata: () => Effect.void,
+                ask: () => Effect.void,
+              },
+            )
+
+            const first = yield* run()
+            expect(calls).toBe(1)
+            expect(first.metadata.routerBackend).toBe("jev")
+            expect(first.metadata.variant).toBe("high")
+            expect(lastPrompt()?.model).toEqual({
+              providerID: ProviderV2.ID.make("openai-llm"),
+              modelID: ModelV2.ID.make("router-test-model"),
+            })
+            expect(lastPrompt()?.variant).toBe("high")
+            const child = (yield* sessions.children(chat.id))[0]
+            expect(child?.id).toBe(first.metadata.sessionId)
+            expect(child?.model).toMatchObject({
+              providerID: "openai-llm",
+              id: "router-test-model",
+              variant: "high",
+            })
+            expect(child?.metadata?.task_model_router).toBe(true)
+
+            const generation = yield* InstanceState.generation
+            const routerConfig = { enabled: true }
+            TaskRouterRuntime.set(generation, routerConfig, false)
+            try {
+              // A marked routed session stays pinned while routing is turned off.
+              yield* run(child!.id)
+              expect(calls).toBe(1)
+              expect(lastPrompt()?.variant).toBe("high")
+
+              // Sessions created before the marker existed retain their saved model
+              // without being misreported as newly routed sessions.
+              const legacy = yield* sessions.create({
+                parentID: chat.id, agent: "general",
+                model: { providerID: ProviderV2.ID.make("openai-llm"), id: ModelV2.ID.make("router-test-model"), variant: "high" },
+              })
+              const resumedLegacy = yield* run(legacy.id)
+              expect(resumedLegacy.metadata).not.toHaveProperty("routerBackend")
+              expect(lastPrompt()?.variant).toBe("high")
+              expect(calls).toBe(1)
+              yield* sessions.remove(legacy.id)
+            } finally {
+              TaskRouterRuntime.reset(generation, routerConfig)
+            }
             yield* run(child!.id)
             expect(calls).toBe(1)
-            expect(promptInput?.variant).toBe("high")
+            expect((yield* sessions.children(chat.id))).toHaveLength(1)
 
-            // Sessions created before the marker existed retain their saved model
-            // without being misreported as newly routed sessions.
-            const legacy = yield* sessions.create({
-              parentID: chat.id, agent: "general",
-              model: { providerID: ProviderV2.ID.make("openai-llm"), id: ModelV2.ID.make("router-test-model"), variant: "high" },
+            // Router is enabled, but an unmarked pre-router child is not retroactively routed.
+            const unmarked = yield* sessions.create({
+              parentID: chat.id,
+              agent: "general",
+              model: {
+                providerID: ProviderV2.ID.make("openai-llm"),
+                id: ModelV2.ID.make("router-test-model"),
+                variant: "high",
+              },
             })
-            const resumedLegacy = yield* run(legacy.id)
-            expect(resumedLegacy.metadata).not.toHaveProperty("routerBackend")
-            expect(promptInput?.variant).toBe("high")
+            const resumedUnmarked = yield* run(unmarked.id)
+            expect(resumedUnmarked.metadata).not.toHaveProperty("routerBackend")
+            expect(lastPrompt()?.variant).toBe("high")
             expect(calls).toBe(1)
-            yield* sessions.remove(legacy.id)
+            yield* sessions.remove(unmarked.id)
+
+            selection = "openai-llm/unapproved-model:high"
+            const failed = yield* run().pipe(Effect.exit)
+            expect(Exit.isFailure(failed)).toBe(true)
+            expect(calls).toBe(2)
+            expect((yield* sessions.children(chat.id))).toHaveLength(1)
+
+            selection = "no_qualified_candidate"
+            promptInput = undefined
+            const refusal = yield* run().pipe(Effect.exit)
+            expect(Exit.isFailure(refusal)).toBe(true)
+            if (Exit.isFailure(refusal)) {
+              expect(Cause.pretty(refusal.cause)).toContain("Task router found no qualified candidate; task not started")
+            }
+            expect(calls).toBe(3)
+            expect(promptInput).toBeUndefined()
+            expect((yield* sessions.children(chat.id))).toHaveLength(1)
+
+            // A matching parent/role alone must not authorize a disallowed resume model.
+            const disallowed = yield* sessions.create({
+              parentID: chat.id,
+              agent: "general",
+              model: {
+                providerID: ProviderV2.ID.make("openai-llm"),
+                id: ModelV2.ID.make("unapproved-model"),
+                variant: "high",
+              },
+              metadata: { task_model_router: true },
+            })
+            const rejected = yield* run(disallowed.id).pipe(Effect.exit)
+            expect(Exit.isFailure(rejected)).toBe(true)
+            expect(calls).toBe(3)
+
+            selection = "openai-llm/router-test-model:high"
+            expectedRole = "custom-worker"
+            const custom = yield* run(undefined, expectedRole)
+            expect(calls).toBe(4)
+            expect(custom.metadata.routerBackend).toBe("jev")
+            expect(lastPrompt()?.agent).toBe(expectedRole)
+            expect(lastPrompt()?.variant).toBe("high")
+            yield* run(custom.metadata.sessionId, expectedRole)
+            expect(calls).toBe(4)
+            expect(lastPrompt()?.variant).toBe("high")
+
+            expectedRole = "excluded-worker"
+            const excluded = yield* run(undefined, expectedRole)
+            const isExcluded = excludeSubagents?.includes(expectedRole) === true
+            expect(calls).toBe(isExcluded ? 4 : 5)
+            if (isExcluded) {
+              expect(excluded.metadata).not.toHaveProperty("routerBackend")
+              expect(lastPrompt()?.model).toMatchObject({ providerID: "openai-llm", modelID: "router-test-model" })
+              expect((yield* sessions.get(excluded.metadata.sessionId)).metadata?.task_model_router).not.toBe(true)
+            } else expect(excluded.metadata.routerBackend).toBe("jev")
+
+            // A marked session remains pinned even if its role is now excluded.
+            const pinned = yield* sessions.create({
+              parentID: chat.id, agent: expectedRole,
+              model: { providerID: ProviderV2.ID.make("openai-llm"), id: ModelV2.ID.make("router-test-model"), variant: "high" },
+              metadata: { task_model_router: true },
+            })
+            const beforeResume = calls
+            const resumed = yield* run(pinned.id, expectedRole)
+            expect(calls).toBe(beforeResume)
+            expect(resumed.metadata.routerBackend).toBe("jev")
+            expect(lastPrompt()?.variant).toBe("high")
+
+            TaskRouterRuntime.set(generation, routerConfig, false)
+            try {
+              const fixed = yield* run(undefined, "excluded-worker")
+              expect(calls).toBe(beforeResume)
+              expect(fixed.metadata).not.toHaveProperty("routerBackend")
+              expect(lastPrompt()?.model).toMatchObject({ providerID: "openai-llm", modelID: "router-test-model" })
+            } finally {
+              TaskRouterRuntime.reset(generation, routerConfig)
+            }
+
+            const primary = yield* run(undefined, "primary-worker")
+            expect(calls).toBe(beforeResume)
+            expect(primary.metadata).not.toHaveProperty("routerBackend")
           } finally {
-            TaskRouterRuntime.reset(generation, routerConfig)
+            globalThis.fetch = originalFetch
+            if (originalAuthContent === undefined) delete process.env.OPENCODE_AUTH_CONTENT
+            else process.env.OPENCODE_AUTH_CONTENT = originalAuthContent
           }
-          yield* run(child!.id)
-          expect(calls).toBe(1)
-          expect((yield* sessions.children(chat.id))).toHaveLength(1)
-
-          // Router is enabled, but an unmarked pre-router child is not retroactively routed.
-          const unmarked = yield* sessions.create({
-            parentID: chat.id,
-            agent: "general",
-            model: {
-              providerID: ProviderV2.ID.make("openai-llm"),
-              id: ModelV2.ID.make("router-test-model"),
-              variant: "high",
+        }),
+      {
+        config: {
+          agent: {
+            "custom-worker": { mode: "subagent" },
+            "excluded-worker": { mode: "all", model: "openai-llm/router-test-model" },
+            "primary-worker": { mode: "primary", model: "openai-llm/router-test-model" },
+          },
+          provider: {
+            "decision-llm": {
+              name: "Synthetic Jev provider",
+              npm: "@ai-sdk/openai-compatible",
+              options: { baseURL: "https://router-test.invalid/v1" },
+              models: {
+                "jev-latest": {
+                  name: "Synthetic Jev Decision Model",
+                  tool_call: false,
+                  modalities: { input: ["text"], output: ["text"] },
+                  limit: { context: 32768, output: 1024 },
+                },
+              },
             },
-          })
-          const resumedUnmarked = yield* run(unmarked.id)
-          expect(resumedUnmarked.metadata).not.toHaveProperty("routerBackend")
-          expect(promptInput?.variant).toBe("high")
-          expect(calls).toBe(1)
-          yield* sessions.remove(unmarked.id)
-
-          selection = "openai-llm/unapproved-model:high"
-          const failed = yield* run().pipe(Effect.exit)
-          expect(Exit.isFailure(failed)).toBe(true)
-          expect(calls).toBe(2)
-          expect((yield* sessions.children(chat.id))).toHaveLength(1)
-
-          selection = "no_qualified_candidate"
-          promptInput = undefined
-          const refusal = yield* run().pipe(Effect.exit)
-          expect(Exit.isFailure(refusal)).toBe(true)
-          if (Exit.isFailure(refusal)) {
-            expect(Cause.pretty(refusal.cause)).toContain("Task router found no qualified candidate; task not started")
-          }
-          expect(calls).toBe(3)
-          expect(promptInput).toBeUndefined()
-          expect((yield* sessions.children(chat.id))).toHaveLength(1)
-
-          // A matching parent/role alone must not authorize a disallowed resume model.
-          const disallowed = yield* sessions.create({
-            parentID: chat.id,
-            agent: "general",
-            model: {
-              providerID: ProviderV2.ID.make("openai-llm"),
-              id: ModelV2.ID.make("unapproved-model"),
-              variant: "high",
-            },
-            metadata: { task_model_router: true },
-          })
-          const rejected = yield* run(disallowed.id).pipe(Effect.exit)
-          expect(Exit.isFailure(rejected)).toBe(true)
-          expect(calls).toBe(3)
-        } finally {
-          globalThis.fetch = originalFetch
-          if (originalAuthContent === undefined) delete process.env.OPENCODE_AUTH_CONTENT
-          else process.env.OPENCODE_AUTH_CONTENT = originalAuthContent
-        }
-      }),
-    {
-      config: {
-        provider: {
-          "decision-llm": {
-            name: "Synthetic Jev provider",
-            npm: "@ai-sdk/openai-compatible",
-            options: { baseURL: "https://router-test.invalid/v1" },
-            models: {
-              "jev-latest": {
-                name: "Synthetic Jev Decision Model",
-                tool_call: false,
-                modalities: { input: ["text"], output: ["text"] },
-                limit: { context: 32768, output: 1024 },
+            "openai-llm": {
+              name: "Synthetic router test provider",
+              npm: "@ai-sdk/openai-compatible",
+              models: {
+                "router-test-model": {
+                  name: "Synthetic router test model",
+                  tool_call: true,
+                  modalities: { input: ["text"], output: ["text"] },
+                  limit: { context: 16384, output: 1024 },
+                  variants: { high: {} },
+                },
               },
             },
           },
-          "openai-llm": {
-            name: "Synthetic router test provider",
-            npm: "@ai-sdk/openai-compatible",
-            models: {
-              "router-test-model": {
-                name: "Synthetic router test model",
-                tool_call: true,
-                modalities: { input: ["text"], output: ["text"] },
-                limit: { context: 16384, output: 1024 },
-                variants: { high: {} },
-              },
+          experimental: {
+            task_model_router: {
+              backend: "jev",
+              model: "decision-llm/jev-latest",
+              allow: ["openai-llm/router-test-model:high"],
+              exclude: [],
+              ...(excludeSubagents === undefined ? {} : { exclude_subagents: excludeSubagents }),
+              minimum_quality_model: "openai-llm/router-reference-model:max",
+              quality_dimensions: ["coding", "reasoning", "agentic"],
+              metadata_file: new URL("../fixture/router-synthetic-metadata.json", import.meta.url).pathname,
             },
-          },
-        },
-        experimental: {
-          task_model_router: {
-            backend: "jev",
-            model: "decision-llm/jev-latest",
-            allow: ["openai-llm/router-test-model:high"],
-            exclude: [],
-            minimum_quality_model: "openai-llm/router-reference-model:max",
-            quality_dimensions: ["coding", "reasoning", "agentic"],
-            metadata_file: new URL("../fixture/router-synthetic-metadata.json", import.meta.url).pathname,
           },
         },
       },
-    },
-  )
+    )
+  }
 })

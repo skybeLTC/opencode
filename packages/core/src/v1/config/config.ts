@@ -182,6 +182,9 @@ export const Info = Schema.Struct({
         model: Schema.String,
         allow: Schema.mutable(Schema.Array(Schema.String)),
         exclude: Schema.optional(Schema.mutable(Schema.Array(Schema.String))),
+        exclude_subagents: Schema.optional(Schema.mutable(Schema.Array(Schema.String))).annotate({
+          description: "Exact subagent names excluded from routing new tasks (default: none)",
+        }),
         metadata_file: Schema.String,
         minimum_quality_model: Schema.String,
         quality_dimensions: Schema.mutable(Schema.Array(Schema.Literals(["overall", "coding", "repository", "reasoning", "agentic"]))),

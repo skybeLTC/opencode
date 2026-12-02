@@ -177,13 +177,17 @@ export const TaskTool = Tool.define(
       if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
       const variant = msg.info.variant
       const router = cfg.experimental?.task_model_router
-      const eligibleRole = ["general", "explore", "scout", "review", "critic"].includes(next.name)
+      const isSubagent = next.mode !== "primary"
       const generation = yield* InstanceState.generation
       const enabled = TaskRouterRuntime.status(generation, router).enabled
-      const markedRouted = eligibleRole && session?.metadata?.task_model_router === true
+      const markedRouted = session?.metadata?.task_model_router === true
+      const routeNew = isSubagent && !!router && enabled && !router.exclude_subagents?.includes(next.name)
       // R8.23 persisted the chosen model but not a router marker. Existing
       // unmarked sessions stay pinned regardless of the current router switch.
-      const routed = eligibleRole && (markedRouted || (!session && !!router && enabled))
+      const routed = markedRouted || (!session && routeNew)
+      if (markedRouted && !isSubagent) {
+        return yield* Effect.fail(new Error(`Cannot resume routed task with a primary agent: ${params.task_id}`))
+      }
       if (markedRouted && !router) {
         return yield* Effect.fail(new Error("Cannot resume routed task: router configuration is missing"))
       }
@@ -193,7 +197,8 @@ export const TaskTool = Tool.define(
       let model = next.model ?? { modelID: msg.info.modelID, providerID: msg.info.providerID }
       let selectedVariant: string | undefined
       let routedBackend = router?.backend
-      if (session?.model && !routed && eligibleRole) {
+      const pinnedResume = isSubagent && !!session?.model
+      if (session?.model && pinnedResume && !routed) {
         if (session.parentID !== ctx.sessionID || session.agent !== next.name) {
           return yield* Effect.fail(new Error(`Invalid pinned task resume: ${params.task_id}`))
         }
@@ -294,7 +299,7 @@ export const TaskTool = Tool.define(
             modelID: model.modelID,
             providerID: model.providerID,
           },
-          variant: routed || (session?.model && eligibleRole) ? selectedVariant : next.model ? undefined : variant,
+          variant: routed || pinnedResume ? selectedVariant : next.model ? undefined : variant,
           agent: next.name,
           parts,
         }).pipe(Effect.provideService(TaskAdmission.OwnedPrompt, submission))

@@ -36,6 +36,7 @@ function projection(config: RouterConfig, inventory: Record<string, Provider.Inf
     observed_at: new Date().toISOString(),
     config: {
       backend: config.backend, model: config.model, allow: [...config.allow], exclude: [...(config.exclude ?? [])],
+      exclude_subagents: [...(config.exclude_subagents ?? [])],
       minimum_quality_model: config.minimum_quality_model, quality_dimensions: [...config.quality_dimensions],
     },
     providers: projectInventory(inventory, admitted),
