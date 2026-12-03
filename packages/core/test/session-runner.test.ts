@@ -6200,6 +6200,30 @@ describe("SessionRunnerLLM", () => {
     ])
   })
 
+  scenario("uses a user reminder on an agent's initial final step", function* (s) {
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("build"), (agent) => {
+        agent.steps = 1
+      }),
+    )
+    yield* s.admit("Finish immediately")
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.resume
+
+    expect(s.requests).toHaveLength(1)
+    expect(s.requests[0]?.toolChoice).toMatchObject({ type: "none" })
+    expect(s.requests[0]?.tools.map((tool) => tool.name)).toContain("echo")
+    expect(s.requests[0]?.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
+    })
+    expect(s.executions).toEqual([])
+    expect((yield* s.context).filter((message) => message.type === "user")).toMatchObject([
+      Expected.user("Finish immediately"),
+    ])
+  })
+
   scenario("forces a text response on an agent's configured final step", function* (s) {
     const agents = yield* Agent.Service
     yield* agents.transform((editor) =>
@@ -6218,11 +6242,17 @@ describe("SessionRunnerLLM", () => {
 
     expect(s.requests).toHaveLength(2)
     expect(s.requests[0]?.toolChoice).toBeUndefined()
+    expect(JSON.stringify(s.requests[0]?.messages)).not.toContain("MAXIMUM STEPS REACHED")
     expect(s.requests[1]?.toolChoice).toMatchObject({ type: "none" })
     // Protocols with native "none" keep these definitions for prompt caching.
     expect(s.requests[1]?.tools.map((tool) => tool.name)).toContain("echo")
+    expect(s.requests[1]?.messages.slice(-2).map((message) => message.role)).toEqual(["tool", "user"])
+    expect(s.requests[1]?.messages.at(-2)?.content).toMatchObject([
+      { type: "tool-result", id: "call-terminal" },
+    ])
+    expect(JSON.stringify(s.requests[1]?.messages.at(-2)?.content)).toContain("done")
     expect(s.requests[1]?.messages.at(-1)).toMatchObject({
-      role: "assistant",
+      role: "user",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
     expect(s.executions).toEqual(["done"])
@@ -6256,6 +6286,11 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests[1]?.toolChoice).toBeUndefined()
     expect(s.requests[1]?.tools).not.toEqual([])
     expect(s.requests[2]?.toolChoice).toMatchObject({ type: "none" })
+    expect(JSON.stringify(s.requests[1]?.messages)).not.toContain("MAXIMUM STEPS REACHED")
+    expect(s.requests[2]?.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
+    })
     expect(s.executions).toEqual(["before", "after"])
   })
 
@@ -7111,15 +7146,12 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests[0]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[1]?.toolChoice).toBeUndefined()
     expect(s.requests[1]?.tools.map((tool) => tool.name)).toContain("echo")
-    expect(s.requests[1]?.messages.at(-1)).not.toMatchObject({
-      role: "assistant",
-      content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
-    })
+    expect(JSON.stringify(s.requests[1]?.messages)).not.toContain("MAXIMUM STEPS REACHED")
     expect(s.requests[2]?.toolChoice).toMatchObject({ type: "none" })
     // The final step keeps tool definitions to preserve provider prompt caching.
     expect(s.requests[2]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[2]?.messages.at(-1)).toMatchObject({
-      role: "assistant",
+      role: "user",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
     expect(s.executions).toEqual(["recovered"])
