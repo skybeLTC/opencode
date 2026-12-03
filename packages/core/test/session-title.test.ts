@@ -282,6 +282,94 @@ for (const timing of ["start", "end"] as const)
     }),
   )
 
+// The decoder integration above covers phase arrival timing; these cases also exercise the collector's
+// ordering and classification independently of the provider's usual sequential block delivery.
+for (const [index, scenario] of [
+  {
+    name: "late final excludes unclassified text",
+    events: [
+      { id: "a", text: "Prelude\n" },
+      { id: "b", text: "Final" },
+      { id: "b", phase: "final_answer" },
+    ],
+    expected: "Final",
+  },
+  {
+    name: "known phase without final cannot supply a title",
+    events: [
+      { id: "a", text: "Planning", phase: "commentary" },
+      { id: "b", text: "Unclassified" },
+    ],
+    expected: undefined,
+  },
+  {
+    name: "null and omitted phases do not erase commentary",
+    events: [
+      { id: "a", text: "Planning", phase: "commentary" },
+      { id: "a", text: " more" },
+      { id: "a", phase: null },
+    ],
+    expected: undefined,
+  },
+  {
+    name: "null only is unclassified",
+    events: [{ id: "a", text: "Plain Title", phase: null }, { id: "a", phase: null }],
+    expected: "Plain Title",
+  },
+  {
+    name: "final blocks are joined in first-seen block order",
+    events: [
+      { id: "a", start: true, phase: "final_answer" },
+      { id: "b", text: "B", phase: "final_answer" },
+      { id: "a", text: "A" },
+      { id: "a", text: "a" },
+      { id: "b", text: "b" },
+    ],
+    expected: "AaBb",
+  },
+  {
+    name: "unclassified blocks retain delta order",
+    events: [{ id: "a", text: "A" }, { id: "b", text: "B" }, { id: "a", text: "a" }],
+    expected: "ABa",
+  },
+  {
+    name: "last string phase wins",
+    events: [
+      { id: "a", text: "Obsolete", phase: "final_answer" },
+      { id: "a", phase: "commentary" },
+      { id: "b", text: "Kept", phase: "final_answer" },
+      { id: "b", phase: null },
+    ],
+    expected: "Kept",
+  },
+].entries())
+  it.effect(`selects title text: ${scenario.name}`, () =>
+    Effect.gen(function* () {
+      yield* enableTitleAgent
+      const sessionID = Session.ID.make(`ses_title_selection_${index}`)
+      yield* insertSession(sessionID)
+      yield* prompt(sessionID, "Name this conversation")
+      titleStream = (request) => {
+        const metadataKey = request.model.route.providerMetadataKey ?? request.model.provider
+        return Stream.fromIterable(
+          scenario.events.map((event) => {
+            const providerMetadata =
+              "phase" in event && event.phase !== undefined ? { [metadataKey]: { phase: event.phase } } : undefined
+            if ("start" in event && event.start) return LLMEvent.textStart({ id: event.id, providerMetadata })
+            return "text" in event && event.text !== undefined
+              ? LLMEvent.textDelta({ id: event.id, text: event.text, providerMetadata })
+              : LLMEvent.textEnd({ id: event.id, providerMetadata })
+          }),
+        )
+      }
+      const title = yield* SessionTitle.Service
+      yield* title.generate(sessionID)
+      const store = yield* SessionStore.Service
+      expect(requests).toHaveLength(1)
+      expect((yield* store.get(sessionID))?.title).toBe(scenario.expected)
+    }),
+  )
+
 it.effect("runs title hooks instead of context hooks", () =>
   Effect.gen(function* () {
     yield* enableTitleAgent

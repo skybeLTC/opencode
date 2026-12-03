@@ -63,8 +63,8 @@ export const layer = Layer.effect(
       readonly text: string
       readonly model: SessionRunnerModel.Resolved
     }) {
-      const chunks: Array<{ id: string; text: string }> = []
-      const commentary = new Set<string>()
+      const blocks = new Map<string, { text: string; phase?: string }>()
+      let deltaText = ""
       let failed = false
       let usage: SessionUsage.Recorded | undefined
       const recordUsage = Effect.suspend(() =>
@@ -87,13 +87,17 @@ export const layer = Layer.effect(
       const metadataKey = prepared.request.model.route.providerMetadataKey ?? prepared.request.model.provider
       yield* llm.stream(prepared.request, prepared.options).pipe(
         Stream.runForEach((event) => {
-          // Responses can classify a text block only when it ends; filter after the stream completes.
+          // Responses can classify a text block only when it ends. Title classification changes only on a string phase.
           if (LLMEvent.is.textStart(event) || LLMEvent.is.textDelta(event) || LLMEvent.is.textEnd(event)) {
+            const block: { text: string; phase?: string } = blocks.get(event.id) ?? { text: "" }
             const phase = event.providerMetadata?.[metadataKey]?.phase
-            if (phase === "commentary") commentary.add(event.id)
-            if (phase === "final_answer" || phase === null) commentary.delete(event.id)
+            if (typeof phase === "string") block.phase = phase
+            if (LLMEvent.is.textDelta(event)) {
+              block.text += event.text
+              deltaText += event.text
+            }
+            blocks.set(event.id, block)
           }
-          if (LLMEvent.is.textDelta(event)) chunks.push({ id: event.id, text: event.text })
           if (LLMEvent.is.stepFinish(event)) {
             const step = SessionUsage.record(event.usage, input.model.cost)
             usage = usage ? SessionUsage.add(usage, step) : step
@@ -109,10 +113,14 @@ export const layer = Layer.effect(
       )
       yield* recordUsage
       if (failed) return
-      return chunks
-        .filter((chunk) => !commentary.has(chunk.id))
-        .map((chunk) => chunk.text)
-        .join("")
+      const parts = [...blocks.values()]
+      const final = parts.filter((block) => block.phase === "final_answer")
+      const text = final.length
+        ? final.map((block) => block.text).join("")
+        : parts.some((block) => block.phase !== undefined)
+          ? ""
+          : deltaText
+      return text
         .split("\n")
         .map((line) => line.trim())
         .find((line) => line.length > 0)
