@@ -55,9 +55,9 @@ const Claims = Schema.fromJsonString(
 )
 const decodeClaims = Schema.decodeUnknownOption(Claims)
 
-const browser = (app: App.Info) =>
+const browser = (app: App.Info, integrationID: Integration.ID) =>
   ({
-    integrationID: Integration.ID.make("openai"),
+    integrationID,
     method: {
       id: browserMethodID,
       type: "oauth",
@@ -175,9 +175,9 @@ function addressInUse(error: Error) {
   return "code" in error && error.code === "EADDRINUSE"
 }
 
-const headless = (app: App.Info) =>
+const headless = (app: App.Info, integrationID: Integration.ID) =>
   ({
-    integrationID: Integration.ID.make("openai"),
+    integrationID,
     method: {
       id: headlessMethodID,
       type: "oauth",
@@ -236,6 +236,11 @@ const headless = (app: App.Info) =>
     refresh: (value) => refresh(headlessMethodID, value, app),
   }) satisfies IntegrationOAuthMethodRegistration
 
+export const codexMethods = (app: App.Info, integrationID: Integration.ID) => [
+  browser(app, integrationID),
+  headless(app, integrationID),
+]
+
 export const OpenAIPlugin = define({
   id: "opencode.provider.openai",
   effect: Effect.fn(function* (ctx) {
@@ -257,8 +262,8 @@ export const OpenAIPlugin = define({
     })
 
     yield* ctx.integration.transform((editor) => {
-      editor.method.update(browser(ctx.app))
-      editor.method.update(headless(ctx.app))
+      for (const registration of codexMethods(ctx.app, Integration.ID.make("openai")))
+        editor.method.update(registration)
     })
     yield* load()
     // Temporary: the Codex list from models.dev, see openai-subscription-models.ts.

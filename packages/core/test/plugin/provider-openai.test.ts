@@ -1,5 +1,6 @@
 import { Money } from "@opencode/schema/money"
 import { Agent } from "@opencode/schema/agent"
+import { App } from "@opencode/core/app"
 import { Session } from "@opencode/core/session"
 import { OpenAIResponses } from "@opencode/ai/protocols/openai-responses"
 import { describe, expect } from "bun:test"
@@ -14,7 +15,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { GithubCopilotPlugin } from "@opencode/core/plugin/provider/github-copilot"
-import { OpenAIPlugin } from "@opencode/core/plugin/provider/openai"
+import { codexMethods, OpenAIPlugin } from "@opencode/core/plugin/provider/openai"
 import { Project } from "@opencode/core/project"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -84,6 +85,23 @@ const request = Effect.fn(function* (
 })
 
 describe("OpenAIPlugin", () => {
+  it.effect("can register the native Codex methods under a separate integration identity", () =>
+    Effect.gen(function* () {
+      yield* addPlugin()
+      const integrations = yield* Integration.Service
+      const app = yield* App.Service
+      const builtin = Integration.ID.make("openai")
+      const alias = Integration.ID.make("fixture-codex")
+      expect(yield* integrations.get(alias)).toBeUndefined()
+      yield* integrations.transform((editor) => {
+        for (const registration of codexMethods(app, alias)) editor.method.update(registration)
+      })
+      expect((yield* integrations.get(alias))?.id).toBe(alias)
+      expect((yield* integrations.get(alias))?.methods).toEqual((yield* integrations.get(builtin))?.methods)
+      expect(yield* integrations.connection.active(alias)).toBeUndefined()
+    }),
+  )
+
   it.effect("registers browser and headless ChatGPT OAuth methods", () =>
     Effect.gen(function* () {
       yield* addPlugin()
