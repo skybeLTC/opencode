@@ -333,6 +333,52 @@ for (const [index, scenario] of [
     expected: "ABa",
   },
   {
+    name: "done-only final text supplies a title",
+    events: [
+      { id: "a", start: true, phase: "final_answer" },
+      { id: "a", endText: "Completed title" },
+    ],
+    expected: "Completed title",
+  },
+  {
+    name: "authoritative final text replaces draft deltas",
+    events: [
+      { id: "a", text: "Draft title", phase: "final_answer" },
+      { id: "a", endText: "Corrected title" },
+    ],
+    expected: "Corrected title",
+  },
+  {
+    name: "done-only unclassified text supplies a title",
+    events: [{ id: "a", start: true }, { id: "a", endText: "Plain title" }],
+    expected: "Plain title",
+  },
+  {
+    name: "authoritative empty text removes draft deltas",
+    events: [{ id: "a", text: "Draft title" }, { id: "a", endText: "" }],
+    expected: undefined,
+  },
+  {
+    name: "an unchanged completion preserves interleaved delta order",
+    events: [{ id: "a", text: "A" }, { id: "b", text: "B" }, { id: "a", text: "a" }, { id: "a", endText: "Aa" }],
+    expected: "ABa",
+  },
+  {
+    name: "a corrected unclassified block keeps other deltas in place",
+    events: [{ id: "a", text: "A" }, { id: "b", text: "B" }, { id: "a", text: "a" }, { id: "a", endText: "C" }],
+    expected: "CB",
+  },
+  {
+    name: "a done-only unclassified block belongs at end arrival rather than start",
+    events: [{ id: "a", start: true }, { id: "b", text: "B" }, { id: "a", endText: "A" }],
+    expected: "BA",
+  },
+  {
+    name: "removes a complete literal think block before selecting a title",
+    events: [{ id: "a", text: "<think>Reasoning text</think>\nActual title" }],
+    expected: "Actual title",
+  },
+  {
     name: "last string phase wins",
     events: [
       { id: "a", text: "Obsolete", phase: "final_answer" },
@@ -356,6 +402,8 @@ for (const [index, scenario] of [
             const providerMetadata =
               "phase" in event && event.phase !== undefined ? { [metadataKey]: { phase: event.phase } } : undefined
             if ("start" in event && event.start) return LLMEvent.textStart({ id: event.id, providerMetadata })
+            if ("endText" in event && event.endText !== undefined)
+              return LLMEvent.textEnd({ id: event.id, text: event.endText, providerMetadata })
             return "text" in event && event.text !== undefined
               ? LLMEvent.textDelta({ id: event.id, text: event.text, providerMetadata })
               : LLMEvent.textEnd({ id: event.id, providerMetadata })
