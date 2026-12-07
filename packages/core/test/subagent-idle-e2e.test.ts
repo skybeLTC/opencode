@@ -170,6 +170,31 @@ const snapshotOnAck = (file: string) =>
     ),
   })
 
+const snapshotOnAdmission = (checkpoint: { readonly file: string; readonly persisted: boolean }) =>
+  makeGlobalNode({
+    service: Job.Service,
+    deps: [Database.node],
+    layer: Layer.effect(
+      Job.Service,
+      Effect.gen(function* () {
+        const jobs = yield* Job.make
+        const { db } = yield* Database.Service
+        return Job.Service.of({
+          ...jobs,
+          start: (input) =>
+            Effect.gen(function* () {
+              if (input.recovery?.kind !== "subagent") return yield* jobs.start(input)
+              // A persisted Job may already have a forked worker, but it must not claim or drain this snapshot.
+              if (checkpoint.persisted) yield* jobs.start({ ...input, run: Effect.never })
+              yield* db.run(sql`VACUUM INTO ${checkpoint.file}`).pipe(Effect.orDie)
+              return yield* Effect.die("fixture end at subagent admission checkpoint")
+            }),
+        })
+      }),
+    ),
+  })
+type AdmissionCheckpoint = Parameters<typeof snapshotOnAdmission>[0]
+
 type Response = ReturnType<typeof TestLLM.text>
 
 const script = (responses: Record<string, ReadonlyArray<Response>>) => {
@@ -189,6 +214,7 @@ const boot = (
     readonly llm: Context.Context<LLMClientService>
     readonly inbox?: InboxNode
     readonly snapshotOnAck?: string
+    readonly admissionCheckpoint?: AdmissionCheckpoint
   },
 ) =>
   Effect.gen(function* () {
@@ -202,6 +228,7 @@ const boot = (
         SessionRunnerModel.node.replace(modelLayer),
         ...(input.inbox ? [SessionInbox.node.replace(input.inbox)] : []),
         ...(input.snapshotOnAck ? [Job.node.replace(snapshotOnAck(input.snapshotOnAck))] : []),
+        ...(input.admissionCheckpoint ? [Job.node.replace(snapshotOnAdmission(input.admissionCheckpoint))] : []),
       ]),
       scope,
     )
@@ -218,6 +245,7 @@ const boot = (
   })
 
 type HarnessInput = {
+  readonly admissionCheckpoint?: AdmissionCheckpoint
   readonly snapshotOnAck?: string
   readonly config?: Record<string, unknown>
   readonly database?: string
@@ -274,6 +302,7 @@ const harness = Effect.fnUntraced(function* (input?: HarnessInput) {
     llm: base.llmContext,
     inbox: input?.inbox,
     snapshotOnAck: input?.snapshotOnAck,
+    admissionCheckpoint: input?.admissionCheckpoint,
   })
   yield* prepareLocation(app, base.location)
   const registry = yield* Tool.Service.pipe(Effect.provide(app.locations.get(base.location)))
@@ -430,6 +459,67 @@ describe("Code Mode session jobs", () => {
 })
 
 describe("subagent idle reports end to end", () => {
+  for (const persisted of [false, true]) {
+    e2e.live(`recovers a Tool admission snapshot ${persisted ? "after" : "before"} Job persistence`, () =>
+      Effect.gen(function* () {
+        const dir = yield* tmpdirScoped()
+        const database = path.join(dir.path, "subagent-admission.sqlite")
+        const h = yield* harness({ admissionCheckpoint: { file: database, persisted } })
+        yield* h.call("checkpoint").pipe(Effect.exit)
+        const next = yield* boot(yield* Effect.scope, { database, global: h.global, llm: h.llmContext })
+        yield* prepareLocation(next, h.location)
+        const children = yield* next.database.db
+          .select()
+          .from(SessionTable)
+          .where(sql`${SessionTable.parent_id} = ${h.parent.id}`)
+          .all()
+          .pipe(Effect.orDie)
+        expect(children).toHaveLength(1)
+        const child = children[0]!
+        const pend = yield* next.database.db.select().from(JobTable).all().pipe(Effect.orDie)
+        expect(pend).toHaveLength(persisted ? 1 : 0)
+        expect(child.time_suspended).toBeNull()
+        expect(yield* next.sessions.inbox(child.id)).toHaveLength(1)
+        yield* next.restart.resumeSuspendedSessions
+        yield* next.execution.awaitIdle(child.id)
+        yield* next.execution.awaitIdle(h.parent.id)
+        if (persisted) {
+          expect(yield* next.sessions.inbox(child.id)).toEqual([])
+          expect((yield* deliveredReports(next, h.parent.id)).map((row) => row.id)).toEqual([pend[0]?.notification_id])
+          yield* next.restart.resumeSuspendedSessions
+          yield* next.execution.awaitIdle(h.parent.id)
+          expect(yield* deliveredReports(next, h.parent.id)).toHaveLength(1)
+        } else {
+          expect(yield* next.sessions.inbox(child.id)).toHaveLength(1)
+          expect(yield* deliveredReports(next, h.parent.id)).toEqual([])
+        }
+      }),
+    )
+  }
+
+  e2e.live("keeps an admitted child prompt parked across restart before the job exists", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const database = path.join(dir.path, "admission.sqlite")
+      const h = yield* harness()
+      const child = yield* h.sessions.create({ parentID: h.parent.id })
+      yield* h.sessions.prompt({ sessionID: child.id, text: "fixture parked child", resume: false })
+      expect(yield* h.jobs.get(child.id)).toBeUndefined()
+      yield* h.database.db.run(sql`VACUUM INTO ${database}`).pipe(Effect.orDie)
+
+      const next = yield* boot(yield* Effect.scope, { database, global: h.global, llm: h.llmContext })
+      yield* next.restart.resumeSuspendedSessions
+      yield* next.execution.awaitIdle(child.id)
+      expect((yield* next.sessions.get(child.id)).parentID).toBe(h.parent.id)
+      expect(yield* next.sessions.inbox(child.id)).toMatchObject([
+        { type: "user", payload: { text: "fixture parked child" } },
+      ])
+      expect(yield* next.jobs.get(child.id)).toBeUndefined()
+      expect(yield* next.jobs.pendingBackground).toEqual([])
+      expect(yield* next.store.listSuspended()).toEqual([])
+    }),
+  )
+
   e2e.live(
     "reports immediately with running background work and again after the shell exits",
     () =>
