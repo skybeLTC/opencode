@@ -904,6 +904,61 @@ describe("subagent idle reports end to end", () => {
   )
 
   e2e.live(
+    "starts a same-ID successor after restart without replaying the old notification",
+    () => Effect.gen(function* () {
+      const base = yield* setup()
+      const database = path.join(base.dir.path, "successor.sqlite")
+      const firstScope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(firstScope, Exit.void))
+      const first = yield* boot(firstScope, { database, global: base.global, llm: base.llmContext })
+      yield* prepareLocation(first, base.location)
+      const parent = yield* first.sessions.create({
+        location: base.location,
+        model: Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") }),
+      })
+      const call = (registry: Tool.Interface, id: string, sessionID?: Session.ID) => executeTool(registry, {
+        sessionID: parent.id, ...toolIdentity,
+        call: { id, type: "tool-call", name: SubagentTool.name,
+          input: { agent: "reviewer", description: "review", prompt: id, ...(sessionID ? { sessionID } : {}) } },
+      })
+      yield* base.llm.serve(script({
+        reviewer: [TestLLM.text("original", "original"), TestLLM.text("successor", "successor")],
+        build: [TestLLM.text("parent ack", "parent-1"), TestLLM.text("parent ack", "parent-2")],
+      }))
+      const registry = yield* Tool.Service.pipe(Effect.provide(first.locations.get(base.location)))
+      const started = yield* call(registry, "first")
+      expect(started).toMatchObject({ status: "completed" })
+      const child = outputSessionID(started.metadata)
+      yield* waitForReports(first, parent.id, 1)
+      yield* first.jobs.wait({ id: child })
+      yield* first.execution.awaitIdle(parent.id)
+      const original = (yield* deliveredReports(first, parent.id))[0]!
+      expect(original.text).toContain("original")
+      yield* Scope.close(firstScope, Exit.void)
+
+      const second = yield* boot(yield* Effect.scope, { database, global: base.global, llm: base.llmContext })
+      yield* prepareLocation(second, base.location)
+      yield* second.restart.resumeSuspendedSessions
+      expect((yield* deliveredReports(second, parent.id)).map(({ id }) => id)).toEqual([original.id])
+      const reopened = yield* Tool.Service.pipe(Effect.provide(second.locations.get(base.location)))
+      const continued = yield* call(reopened, "next", child)
+      expect(continued).toMatchObject({ status: "completed" })
+      expect(outputSessionID(continued.metadata)).toBe(child)
+      yield* waitForReports(second, parent.id, 2)
+      yield* second.jobs.wait({ id: child })
+      yield* second.restart.resumeSuspendedSessions
+      const reports = yield* deliveredReports(second, parent.id)
+      expect(reports).toHaveLength(2)
+      expect(reports[0]?.id).toBe(original.id)
+      expect(reports[1]?.id).not.toBe(original.id)
+      expect(reports[1]?.text).toContain("successor")
+      expect(reports[1]?.metadata?.childID).toBe(child)
+      expect(yield* second.jobs.pendingBackground).toEqual([])
+    }),
+    30_000,
+  )
+
+  e2e.live(
     "deleting a parent mid-run settles cleanly without leftover job rows",
     () => {
       const errors: string[] = []
