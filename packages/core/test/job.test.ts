@@ -606,6 +606,7 @@ describe("Job", () => {
       expect(yield* jobs.currentGeneration(job.id)).toMatchObject({ running: true })
       expect(yield* jobs.prepareSubagentReport(job.id)).toEqual({
         mode: "background",
+        generation: expect.any(Number),
         notificationID: job.notificationID,
         recovery,
         startedAt: job.started_at,
@@ -669,6 +670,9 @@ describe("Job", () => {
       const current = yield* jobs.currentGeneration(job.id)
       expect(current?.generation).not.toBe(generation)
       expect(current?.running).toBe(true)
+      expect(yield* jobs.cancel(job.id, generation)).toBeUndefined()
+      expect(yield* jobs.get(job.id)).toMatchObject({ status: "running" })
+      expect(yield* jobs.pendingBackground).toHaveLength(2)
 
       yield* Deferred.succeed(latch, undefined)
       // The superseded generation still resolves its waiters instead of dropping the settlement.

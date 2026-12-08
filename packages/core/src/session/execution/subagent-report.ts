@@ -135,10 +135,12 @@ export const make = (deps: Deps) => {
     const period = periods.get(sessionID)
     periods.delete(sessionID)
     const jobState = yield* deps.jobs.prepareSubagentReport(sessionID, period?.boundGeneration)
+    const generation = jobState.mode === "background" ? jobState.generation : period?.boundGeneration
     const initial = yield* deps.store.get(sessionID)
     // An automation run's child finishes quietly; only a follow-up the parent sent through a Job reports back.
     if ((!initial?.parentID || Automation.isRunSession(sessionID)) && jobState.mode === "none") {
       return {
+        generation,
         commit: () => deps.store.release(sessionID, period?.startedSeq),
         deliver: Effect.void,
       }
@@ -196,7 +198,7 @@ export const make = (deps: Deps) => {
       }),
     )
 
-    return { commit, deliver }
+    return { commit, deliver, generation }
   })
 
   return { started, clear, prepare }

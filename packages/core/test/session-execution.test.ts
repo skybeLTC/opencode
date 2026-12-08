@@ -24,6 +24,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Shell } from "@opencode/core/shell"
 import { BlobStore } from "@opencode/core/blob-store"
 import { Environment } from "@opencode/core/environment/index"
@@ -366,6 +367,63 @@ describe("SessionExecution lifecycle", () => {
       ])
       expect((yield* claims(database))[child]).toBe(false)
       expect(yield* attempts(database, child)).toBe(0)
+    }),
+  )
+
+  it.effect("does not cancel a successor launched while the interrupted child settles", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const parent = Session.ID.make("ses_old_settlement_parent")
+      const child = Session.ID.make("ses_old_settlement_child")
+      yield* seedSessions(database, [parent])
+      yield* seedSessions(database, [child], { parent_id: parent })
+      const running = yield* Deferred.make<void>()
+      const prepared = yield* Deferred.make<void>()
+      const settle = yield* Deferred.make<void>()
+      const oldRecorded = yield* Deferred.make<void>()
+      const resumed = yield* Deferred.make<void>()
+      const finish = yield* Deferred.make<void>()
+      let childDrains = 0
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const context = yield* buildExecution(scope, ({ sessionID }) => Effect.suspend(() => {
+        if (sessionID !== child) return Effect.void
+        return childDrains++ === 0
+          ? Deferred.succeed(running, undefined).pipe(Effect.andThen(Effect.never))
+          : Deferred.succeed(resumed, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+      }), undefined, {
+        ...jobs,
+        recordSubagentReport: (report) => jobs.recordSubagentReport(report).pipe(
+          Effect.tap(() => report.status === "cancelled" ? Deferred.succeed(oldRecorded, undefined) : Effect.void),
+        ),
+        prepareSubagentReport: (id, generation) => jobs.prepareSubagentReport(id, generation).pipe(
+          Effect.tap((report) => id === child && report.mode === "background"
+            ? Deferred.succeed(prepared, undefined).pipe(Effect.andThen(Deferred.await(settle)))
+            : Effect.void),
+        ),
+      })
+      const execution = Context.get(context, SessionExecution.Service)
+      const recovery = { kind: "subagent" as const, childSessionID: child, parentSessionID: parent, agent: "general", description: "Fixture" }
+      const first = yield* SubagentJob.start(jobs, execution, recovery)
+      yield* Deferred.await(running)
+      expect(yield* execution.interrupt(child)).toBe(true)
+      yield* Deferred.await(prepared)
+      const successor = yield* SubagentJob.start(jobs, execution, recovery)
+      expect(successor.notificationID).not.toBe(first.notificationID)
+      yield* Deferred.succeed(settle, undefined)
+      yield* Deferred.await(oldRecorded)
+      expect(yield* jobs.get(child)).toMatchObject({ notificationID: successor.notificationID, status: "running" })
+      yield* Deferred.await(resumed)
+      yield* Deferred.succeed(finish, undefined)
+      yield* execution.awaitIdle(child)
+      const notices = yield* SessionInbox.list(database.db, parent)
+      expect(notices.filter((notice) => notice.id === first.notificationID)).toMatchObject([
+        { payload: { metadata: { state: "cancelled" } } },
+      ])
+      expect(notices.filter((notice) => notice.id === successor.notificationID)).toMatchObject([
+        { payload: { metadata: { state: "completed" } } },
+      ])
+      expect(yield* jobs.pendingBackground).toEqual([])
     }),
   )
 
