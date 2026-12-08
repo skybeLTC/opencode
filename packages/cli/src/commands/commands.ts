@@ -475,10 +475,14 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         Spec.make("list", {
           description: "List top-level sessions in the current project, newest first",
           params: {
+            global: Flag.Boolean("global").pipe(
+              Flag.withDescription("List non-archived top-level sessions across all projects"),
+              Flag.withDefault(false),
+            ),
             maxCount: Flag.Int("max-count").pipe(
               Flag.withAlias("n"),
               Flag.withSchema(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
-              Flag.withDescription("Limit to N most recent sessions (default: 100)"),
+              Flag.withDescription("Limit to N most recent sessions (default: 100; unlimited with --global)"),
               Flag.optional,
             ),
             format: Flag.Literals("format", ["table", "json"]).pipe(
