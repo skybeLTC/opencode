@@ -93,7 +93,7 @@ type Active = {
   settling: boolean
   consumed: boolean
   reported: boolean
-  cancelledByCaller: boolean
+  cancellation: { byCaller: boolean }
   recovery?: Recovery
   cancel?: Effect.Effect<void>
 }
@@ -140,7 +140,7 @@ export type StartInput = {
   recovery?: Recovery
   notificationID?: SessionMessage.ID
   background?: boolean
-  run: Effect.Effect<string, unknown>
+  run: Effect.Effect<string, unknown> | ((cancelledByCaller: () => boolean) => Effect.Effect<string, unknown>)
   // Runs when the job is cancelled (`cancel`, `cancelSession`), before its work is interrupted. Teardown, such as
   // a server shutdown, interrupts the work without it.
   cancel?: Effect.Effect<void>
@@ -415,7 +415,7 @@ export const make = Effect.gen(function* () {
               settling: false,
               consumed: false,
               reported: false,
-              cancelledByCaller: false,
+               cancellation: { byCaller: false },
               recovery: input.recovery,
               cancel: input.cancel,
             }
@@ -426,13 +426,16 @@ export const make = Effect.gen(function* () {
           }),
         )
         if ("job" in result && result.job.isBackgrounded) yield* updated(listed(result.info, result.job.recovery))
-        if ("job" in result)
-          yield* restore(input.run).pipe(
+        if ("job" in result) {
+          const job = result.job
+          const run = input.run
+          yield* restore(Effect.suspend(() => typeof run === "function" ? run(() => job.cancellation.byCaller) : run)).pipe(
             Effect.exit,
-            Effect.flatMap((exit) => settle(input.id, result.job, exit)),
+            Effect.flatMap((exit) => settle(input.id, job, exit)),
             Effect.asVoid,
-            Effect.forkIn(result.job.scope, { startImmediately: true }),
+            Effect.forkIn(job.scope, { startImmediately: true }),
           )
+        }
         return result.info
       }),
     )
@@ -571,7 +574,6 @@ export const make = Effect.gen(function* () {
         const next = {
           ...job,
           blockingSessions: new Map<SessionSchema.ID, number>(),
-          cancelledByCaller: persist,
           info: {
             ...job.info,
             status: "cancelled" as const,
@@ -580,6 +582,8 @@ export const make = Effect.gen(function* () {
         }
         // Settling work owns its outbox row: the settlement commit writes or deletes it.
         if (persist && !job.settling) yield* persistBackground(next)
+        // The run may outlive this registry entry. Record explicit cancellation on its own generation.
+        job.cancellation.byCaller = persist
         return [
           {
             info: snapshot(next),
@@ -711,7 +715,7 @@ export const make = Effect.gen(function* () {
   })
 
   const isCancelled: Interface["isCancelled"] = Effect.fn("Job.isCancelled")(function* (id) {
-    return (yield* SynchronizedRef.get(state.jobs)).get(id)?.cancelledByCaller === true
+    return (yield* SynchronizedRef.get(state.jobs)).get(id)?.cancellation.byCaller === true
   })
 
   const prepareSubagentReport: Interface["prepareSubagentReport"] = Effect.fn("Job.prepareSubagentReport")(

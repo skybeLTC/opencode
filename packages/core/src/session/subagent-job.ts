@@ -29,14 +29,8 @@ export function start(
     recovery,
     notificationID,
     background: true,
-    run: execution.resume(id).pipe(
-      // Only an explicit caller cancel releases the child's claim. A server shutdown
-      // interrupts this job but must leave the child resumable on the next start.
-      Effect.onInterrupt(() =>
-        jobs.isCancelled(id).pipe(Effect.flatMap((cancelled) => (cancelled ? execution.interrupt(id) : Effect.void))),
-      ),
-      Effect.as(""),
-    ),
+    // Only an explicit cancel of this Job generation may stop the busy period it joined.
+    run: (cancelledByCaller) => execution.resume(id, { cancelledByCaller }).pipe(Effect.as("")),
   })
 }
 

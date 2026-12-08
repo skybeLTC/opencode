@@ -486,7 +486,7 @@ const layer = Layer.unwrap(
         return SessionExecution.Service.of({
           active: coordinator.active,
           isActive: coordinator.isActive,
-          resume: coordinator.run,
+          resume: (id) => coordinator.run(id),
           wake: coordinator.wake,
           interrupt: (sessionID) => coordinator.interrupt(sessionID),
           awaitIdle: coordinator.awaitIdle,

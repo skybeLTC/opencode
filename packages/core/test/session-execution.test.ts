@@ -197,6 +197,59 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  for (const stop of ["explicit cancel", "owner teardown"] as const) {
+    it.effect(`native SubagentJob preserves or retires the durable wake on ${stop}`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const inbox = yield* SessionInbox.Service
+        const parent = Session.ID.create()
+        const child = Session.ID.create()
+        yield* seedSessions(database, [parent])
+        yield* seedSessions(database, [child], { parent_id: parent })
+        const jobScope = yield* Scope.fork(yield* Effect.scope)
+        const executionScope = yield* Scope.fork(yield* Effect.scope)
+        const jobs = yield* Job.make.pipe(Scope.provide(jobScope))
+        const started = yield* Deferred.make<void>()
+        let childDrains = 0
+        const context = yield* buildExecution(executionScope, ({ sessionID }) => sessionID !== child
+          ? Effect.void
+          : Effect.sync(() => { childDrains++ }).pipe(
+              Effect.andThen(Deferred.succeed(started, undefined)),
+              Effect.andThen(Effect.never),
+            ), undefined, jobs)
+        const execution = Context.get(context, SessionExecution.Service)
+        const job = yield* SubagentJob.start(jobs, execution, {
+          kind: "subagent", childSessionID: child, parentSessionID: parent, agent: "general", description: "Fixture",
+        })
+        yield* Deferred.await(started)
+        expect((yield* claims(database))[child]).toBe(true)
+        const pending = yield* inbox.admit({ id: SessionMessage.ID.create(), sessionID: child,
+          item: { type: "user", delivery: "queue", payload: SessionInbox.UserPayload.make({ text: "pinned pending input" }) } })
+        // Seed the durable restart intent independently of the fake drain's input processing.
+        yield* database.db.update(SessionInboxTable).set({ wake_on_restart: true })
+          .where(eq(SessionInboxTable.id, pending.id)).run().pipe(Effect.orDie)
+        yield* execution.wake(child)
+        if (stop === "explicit cancel") {
+          expect(yield* jobs.cancel(child)).toMatchObject({ status: "cancelled", notificationID: job.notificationID })
+          yield* execution.awaitIdle(child)
+          expect(yield* jobs.pendingBackground).toEqual([])
+          expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+            { id: job.notificationID, payload: { metadata: { state: "cancelled" } } },
+          ])
+        } else {
+          yield* Scope.close(jobScope, Exit.void)
+          yield* Scope.close(executionScope, Exit.void)
+          expect(yield* jobs.pendingBackground).toMatchObject([{ notificationID: job.notificationID, status: "running" }])
+          expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+        }
+        const durable = yield* database.db.select().from(SessionInboxTable).where(eq(SessionInboxTable.id, pending.id)).get()
+        expect(durable?.wake_on_restart).toBe(stop === "owner teardown")
+        expect((yield* claims(database))[child]).toBe(stop === "owner teardown")
+        expect(childDrains).toBe(1)
+      }),
+    )
+  }
+
   it.effect("tells the drain once the user stopped it", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

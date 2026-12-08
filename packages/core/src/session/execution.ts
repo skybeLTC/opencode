@@ -23,7 +23,9 @@ export interface Interface {
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /** Starts execution while idle or joins the active execution. */
-  readonly resume: (sessionID: SessionSchema.ID) => Effect.Effect<void, SessionRunner.RunError>
+  readonly resume: (sessionID: SessionSchema.ID, options?: {
+    readonly cancelledByCaller: () => boolean
+  }) => Effect.Effect<void, SessionRunner.RunError>
   /** Registers newly recorded work. Repeated wakeups may coalesce. */
   readonly wake: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   /**
@@ -206,7 +208,15 @@ export const layer = Layer.effect(
           if (next._tag === "Control" || next._tag === "Promote") yield* coordinator.wake(sessionID, "steer")
           return interrupted
         }),
-      resume: coordinator.run,
+      resume: (sessionID, options) => {
+        if (!options) return coordinator.run(sessionID)
+        return coordinator.run(sessionID, (stopOwned) => Effect.suspend(() => {
+          if (!options.cancelledByCaller()) return Effect.void
+          return db.transaction(() => Effect.gen(function* () {
+            if (yield* stopOwned("user")) yield* SessionInbox.retireWakes(db, sessionID)
+          })).pipe(Effect.orDie)
+        }))
+      },
       wake: coordinator.wake,
       awaitIdle: coordinator.awaitIdle,
     })

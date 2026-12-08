@@ -7,6 +7,103 @@ import { testEffect } from "./lib/effect"
 const it = testEffect(Layer.empty)
 
 describe("SessionRunCoordinator", () => {
+  it.effect("a delayed resume finalizer cannot interrupt a successor busy period", () =>
+    Effect.gen(function* () {
+      const firstDone = yield* Deferred.make<void>()
+      const cleanup = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const successorStarted = yield* Deferred.make<void>()
+      const successorDone = yield* Deferred.make<void>()
+      let drains = 0
+      let interrupted: boolean | undefined
+      const coordinator = yield* SessionRunCoordinator.make<string, never, "user">({
+        drain: () => Effect.suspend(() => drains++ === 0 ? Deferred.await(firstDone) :
+          Deferred.succeed(successorStarted, undefined).pipe(Effect.andThen(Deferred.await(successorDone)))),
+      })
+      const waiting = yield* coordinator.run("child", (stop) => Deferred.succeed(cleanup, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+        Effect.andThen(stop("user")),
+        Effect.tap((result) => Effect.sync(() => { interrupted = result })),
+        Effect.asVoid,
+      )).pipe(Effect.forkScoped({ startImmediately: true }))
+      const cancelling = yield* Fiber.interrupt(waiting).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.await(cleanup)
+      yield* Effect.gen(function* () {
+        yield* Deferred.succeed(firstDone, undefined)
+        yield* coordinator.awaitIdle("child")
+        yield* coordinator.wake("child")
+        yield* Deferred.await(successorStarted)
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      yield* Fiber.join(cancelling)
+      expect(interrupted).toBe(false)
+      expect(yield* coordinator.draining).toEqual(new Set(["child"]))
+      expect(coordinator.interruption("child")).toBeUndefined()
+      yield* Deferred.succeed(successorDone, undefined)
+      yield* coordinator.awaitIdle("child")
+    }),
+  )
+
+  it.effect("an interrupted owned resume stops its own busy period and claims its pending wake", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const reasons: Array<"user" | undefined> = []
+      let drains = 0
+      let stopped: boolean | undefined
+      const coordinator = yield* SessionRunCoordinator.make<string, never, "user">({
+        drain: () => Effect.sync(() => ++drains).pipe(
+          Effect.andThen(Deferred.succeed(started, undefined)),
+          Effect.andThen(Effect.never),
+        ),
+        settled: (_key, _exit, reason) => Effect.sync(() => void reasons.push(reason)),
+      })
+      const resumed = yield* coordinator.run("child", (stopOwned) => stopOwned("user").pipe(
+        Effect.tap((result) => Effect.sync(() => { stopped = result })),
+        Effect.asVoid,
+      )).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.await(started)
+      yield* coordinator.wake("child")
+      yield* Fiber.interrupt(resumed)
+      yield* coordinator.awaitIdle("child")
+      expect(stopped).toBe(true)
+      expect(reasons).toEqual(["user"])
+      expect(drains).toBe(1)
+      expect(yield* coordinator.isActive("child")).toBe(false)
+    }),
+  )
+
+  it.effect("an owned resume interrupted during terminal settlement preserves the pending successor", () =>
+    Effect.gen(function* () {
+      const settling = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const reasons: Array<"user" | undefined> = []
+      let drains = 0
+      let stopped: boolean | undefined
+      const coordinator = yield* SessionRunCoordinator.make<string, never, "user">({
+        drain: () => Effect.sync(() => void drains++),
+        settled: (_key, _exit, reason) => Effect.gen(function* () {
+          reasons.push(reason)
+          if (reasons.length !== 1) return
+          yield* Deferred.succeed(settling, undefined)
+          yield* Deferred.await(release)
+        }),
+      })
+      const resumed = yield* coordinator.run("child", (stopOwned) => stopOwned("user").pipe(
+        Effect.tap((result) => Effect.sync(() => { stopped = result })),
+        Effect.asVoid,
+      )).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.await(settling)
+      yield* Effect.gen(function* () {
+        yield* coordinator.wake("child")
+        yield* Fiber.interrupt(resumed)
+        expect(stopped).toBe(false)
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      yield* coordinator.awaitIdle("child")
+      expect(drains).toBe(2)
+      expect(reasons).toEqual([undefined, undefined])
+      expect(yield* coordinator.isActive("child")).toBe(false)
+    }),
+  )
+
   it.effect("joins concurrent resumes for one key", () =>
     Effect.gen(function* () {
       const gate = yield* Deferred.make<void>()

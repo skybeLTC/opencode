@@ -12,7 +12,7 @@ export interface Coordinator<Key, E, Reason = never> {
   /** Checks ownership for one key, including cleanup and terminal settlement. */
   readonly isActive: (key: Key) => Effect.Effect<boolean>
   /** Starts an execution while idle, or joins the active execution and returns its exit. */
-  readonly run: (key: Key) => Effect.Effect<void, E>
+  readonly run: (key: Key, onInterrupt?: OnInterrupt<Reason>) => Effect.Effect<void, E>
   /** Rings the doorbell: an idle key starts an execution; an active one drains again before settling. */
   readonly wake: (key: Key, scope?: Promotable) => Effect.Effect<void>
   /**
@@ -27,6 +27,8 @@ export interface Coordinator<Key, E, Reason = never> {
   /** Resolves once no execution is active for the key. Returns immediately when already idle and never starts work. */
   readonly awaitIdle: (key: Key) => Effect.Effect<void>
 }
+
+type OnInterrupt<Reason> = (stopOwned: (reason: Reason) => Effect.Effect<boolean>) => Effect.Effect<void>
 
 /**
  * One execution is a busy period for one key: one fiber that drains from the first wake
@@ -120,16 +122,16 @@ export const make = <Key, E, Reason = never>(options: {
 
     const isActive = (key: Key) => Effect.sync(() => executions.has(key))
 
-    const run = (key: Key): Effect.Effect<void, E> =>
+    const run = (key: Key, onInterrupt?: OnInterrupt<Reason>): Effect.Effect<void, E> =>
       Effect.suspend(() => {
-        const execution = executions.get(key)
-        if (execution !== undefined) {
-          // A stopping execution refuses joiners: wait out its cleanup, then run fresh.
-          if (execution.stopping)
-            return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key)))
-          return Deferred.await(execution.done)
-        }
-        return Deferred.await(start(key, true, "input").done)
+        const execution = executions.get(key) ?? start(key, true, "input")
+        // While waiting for a stopping period, this caller has not joined any execution.
+        if (execution.stopping)
+          return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(run(key, onInterrupt)))
+        const wait = Deferred.await(execution.done)
+        return onInterrupt === undefined ? wait : wait.pipe(Effect.onInterrupt(() =>
+          onInterrupt((reason) => interrupt(key, reason, execution)),
+        ))
       })
 
     const wake = (key: Key, scope: Promotable = "input") =>
@@ -143,15 +145,15 @@ export const make = <Key, E, Reason = never>(options: {
         start(key, false, scope)
       })
 
-    const interrupt = (key: Key, reason?: Reason): Effect.Effect<boolean> =>
+    const interrupt = (key: Key, reason?: Reason, expected?: Execution<E, Reason>): Effect.Effect<boolean> =>
       Effect.sync(() => {
         const execution = executions.get(key)
-        if (execution === undefined || execution.stopping) return false
+        if (execution === undefined || execution.stopping || (expected !== undefined && expected !== execution)) return false
         if (execution.owner === undefined) {
           // Settlement window: the owner exited but the settled hook has not finished. The
           // terminal outcome is already decided, so no reason attaches — but the interrupt
           // still claims the recorded wakes so settle does not start a dead-intent successor.
-          execution.pendingWake = undefined
+          if (expected === undefined) execution.pendingWake = undefined
           return false
         }
         execution.stopping = true
