@@ -370,7 +370,7 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
-  it.effect("does not cancel a successor launched while the interrupted child settles", () =>
+  for (const order of ["after", "before"] as const) it.effect(`does not claim or cancel a successor launched ${order} report preparation`, () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const jobs = yield* Job.Service
@@ -396,17 +396,20 @@ describe("SessionExecution lifecycle", () => {
         recordSubagentReport: (report) => jobs.recordSubagentReport(report).pipe(
           Effect.tap(() => report.status === "cancelled" ? Deferred.succeed(oldRecorded, undefined) : Effect.void),
         ),
-        prepareSubagentReport: (id, generation) => jobs.prepareSubagentReport(id, generation).pipe(
-          Effect.tap((report) => id === child && report.mode === "background"
-            ? Deferred.succeed(prepared, undefined).pipe(Effect.andThen(Deferred.await(settle)))
-            : Effect.void),
-        ),
+        prepareSubagentReport: (id, generation) => {
+          const prepare = jobs.prepareSubagentReport(id, generation)
+          if (id !== child) return prepare
+          const gate = Deferred.succeed(prepared, undefined).pipe(Effect.andThen(Deferred.await(settle)))
+          return order === "before" ? gate.pipe(Effect.andThen(prepare))
+            : prepare.pipe(Effect.tap((report) => report.mode === "background" ? gate : Effect.void))
+        },
       })
       const execution = Context.get(context, SessionExecution.Service)
       const recovery = { kind: "subagent" as const, childSessionID: child, parentSessionID: parent, agent: "general", description: "Fixture" }
       const first = yield* SubagentJob.start(jobs, execution, recovery)
       yield* Deferred.await(running)
-      expect(yield* execution.interrupt(child)).toBe(true)
+      if (order === "before") yield* jobs.cancel(child).pipe(Effect.forkScoped({ startImmediately: true }))
+      else expect(yield* execution.interrupt(child)).toBe(true)
       yield* Deferred.await(prepared)
       const successor = yield* SubagentJob.start(jobs, execution, recovery)
       expect(successor.notificationID).not.toBe(first.notificationID)
@@ -423,6 +426,7 @@ describe("SessionExecution lifecycle", () => {
       expect(notices.filter((notice) => notice.id === successor.notificationID)).toMatchObject([
         { payload: { metadata: { state: "completed" } } },
       ])
+      expect(notices.map(({ id }) => id).sort()).toEqual([first.notificationID!, successor.notificationID!].sort())
       expect(yield* jobs.pendingBackground).toEqual([])
     }),
   )

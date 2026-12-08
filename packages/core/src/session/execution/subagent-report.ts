@@ -18,6 +18,7 @@ export type Outcome =
 export type Period = {
   readonly startedSeq: number
   readonly boundGeneration?: number
+  readonly boundNotificationID?: SessionMessage.ID
 }
 
 export type Deps = {
@@ -159,18 +160,29 @@ export const make = (deps: Deps) => {
         yield* deps.store.release(sessionID, period?.startedSeq)
         const child = yield* deps.store.get(sessionID)
         const parent = child?.parentID ? yield* deps.store.get(child.parentID) : undefined
+        const previous = period?.boundNotificationID
+        const marker = jobState.mode === "none" && previous
+          ? yield* deps.jobs.cancelledSubagentMarker(sessionID, previous)
+          : undefined
+        const background = jobState.mode === "background" ? jobState : marker && previous
+          ? { notificationID: previous, ...marker }
+          : undefined
+        // A previous notice was already acknowledged or removed. Never substitute a second generic notice.
+        if (previous && !background) return
         if (!child?.parentID || !parent) {
-          if (jobState.mode === "background") {
-            yield* deps.jobs.deleteBackgroundRow(jobState.notificationID)
-            box.postCommit = { type: "cleanup", notificationID: jobState.notificationID }
+          if (background) {
+            yield* deps.jobs.deleteBackgroundRow(background.notificationID)
+            box.postCommit = { type: "cleanup", notificationID: background.notificationID }
           }
           return
         }
-        const resolved = yield* resolveBody(sessionID, outcome, period?.startedSeq, jobState.mode)
+        const resolved = marker
+          ? { status: "cancelled" as const, body: "Subagent cancelled" }
+          : yield* resolveBody(sessionID, outcome, period?.startedSeq, jobState.mode)
         if (!resolved) return
         const recovery =
-          jobState.mode === "background"
-            ? jobState.recovery
+          background
+            ? background.recovery
             : {
                 kind: "subagent" as const,
                 parentSessionID: child.parentID,
@@ -179,11 +191,11 @@ export const make = (deps: Deps) => {
                 description: child.title ?? "Subagent",
               }
         const report: Job.SubagentOutboxReport = {
-          notificationID: jobState.mode === "background" ? jobState.notificationID : SessionMessage.ID.create(),
+          notificationID: background?.notificationID ?? SessionMessage.ID.create(),
           recovery: { ...recovery, outstanding: running },
           status: resolved.status,
           ...(resolved.status === "completed" ? { output: resolved.body } : { error: resolved.body }),
-          ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),
+          ...(background ? { startedAt: background.startedAt } : {}),
         }
         yield* deps.jobs.recordSubagentReport(report)
         box.postCommit = { type: "deliver", report }

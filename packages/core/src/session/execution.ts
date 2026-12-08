@@ -144,6 +144,7 @@ export const layer = Layer.effect(
             subagentReport.started(sessionID, {
               startedSeq: event.durable.seq,
               boundGeneration: bound?.running ? bound.generation : undefined,
+              boundNotificationID: bound?.notificationID,
             })
           }),
         ),

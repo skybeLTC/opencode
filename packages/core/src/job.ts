@@ -185,8 +185,15 @@ export interface Interface {
   readonly isCancelled: (id: string) => Effect.Effect<boolean>
   readonly currentGeneration: (
     id: string,
-  ) => Effect.Effect<{ readonly generation: number; readonly running: boolean } | undefined>
+  ) => Effect.Effect<{
+    readonly generation: number
+    readonly running: boolean
+    readonly notificationID?: SessionMessage.ID
+  } | undefined>
   readonly prepareSubagentReport: (id: string, boundGeneration?: number) => Effect.Effect<SubagentReportState>
+  readonly cancelledSubagentMarker: (id: SessionSchema.ID, notice: SessionMessage.ID) => Effect.Effect<
+    { readonly recovery: Extract<Recovery, { kind: "subagent" }>; readonly startedAt: number } | undefined
+  >
   readonly recordSubagentReport: (report: SubagentOutboxReport) => Effect.Effect<void>
   readonly deleteBackgroundRow: (notificationID: SessionMessage.ID) => Effect.Effect<void>
 }
@@ -694,7 +701,13 @@ export const make = Effect.gen(function* () {
   const currentGeneration: Interface["currentGeneration"] = Effect.fn("Job.currentGeneration")(function* (id) {
     const job = (yield* SynchronizedRef.get(state.jobs)).get(id)
     if (!job) return undefined
-    return { generation: job.generation, running: job.info.status === "running" && !job.settling }
+    const running = job.info.status === "running" && !job.settling
+    return {
+      generation: job.generation, running,
+      ...(running && job.isBackgrounded && job.recovery?.kind === "subagent" && job.info.notificationID
+        ? { notificationID: job.info.notificationID }
+        : {}),
+    }
   })
 
   const isCancelled: Interface["isCancelled"] = Effect.fn("Job.isCancelled")(function* (id) {
@@ -705,6 +718,7 @@ export const make = Effect.gen(function* () {
     function* (id, boundGeneration) {
       return yield* SynchronizedRef.modify(state.jobs, (jobs): readonly [SubagentReportState, Map<string, Active>] => {
         const job = jobs.get(id)
+        if (boundGeneration !== undefined && job?.generation !== boundGeneration) return [{ mode: "none" }, jobs]
         // A generation reports at most once, even when an earlier attempt only observed a cancel.
         if (!job?.isBackgrounded || job.reported || !job.info.notificationID || job.recovery?.kind !== "subagent") {
           return [{ mode: "none" }, jobs]
@@ -712,8 +726,7 @@ export const make = Effect.gen(function* () {
         const live = job.info.status === "running" && !job.settling
         // A cancel within this busy period already consumed the live entry, but it still belongs
         // here. A creation-tick interruption never bound a generation, so any cancel matches.
-        const cancelled =
-          job.info.status === "cancelled" && (boundGeneration === undefined || job.generation === boundGeneration)
+        const cancelled = job.info.status === "cancelled"
         if (!live && !cancelled) return [{ mode: "none" }, jobs]
         const updated: Active = {
           ...job,
@@ -734,6 +747,16 @@ export const make = Effect.gen(function* () {
       })
     },
   )
+
+  // Only called inside the settlement transaction. A successor can replace the in-memory entry, but cannot
+  // own this notification ID. Don't recreate a marker already acknowledged or removed by tree deletion.
+  const cancelledSubagentMarker: Interface["cancelledSubagentMarker"] = Effect.fnUntraced(function* (id, notice) {
+    const row = yield* db.select().from(JobTable).where(and(
+      eq(JobTable.notification_id, notice), eq(JobTable.child_session_id, id), eq(JobTable.status, "cancelled"),
+    )).get().pipe(Effect.orDie)
+    if (row?.recovery?.kind !== "subagent") return undefined
+    return { recovery: row.recovery, startedAt: row.time_created }
+  })
 
   // Called from inside Bus.publish's BEGIN IMMEDIATE commit callback: pure SQL only, never state.jobs.
   const recordSubagentReport: Interface["recordSubagentReport"] = Effect.fn("Job.recordSubagentReport")(
@@ -790,6 +813,7 @@ export const make = Effect.gen(function* () {
     isCancelled,
     currentGeneration,
     prepareSubagentReport,
+    cancelledSubagentMarker,
     recordSubagentReport,
     deleteBackgroundRow,
   })
