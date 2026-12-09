@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test"
 import { $ } from "bun"
 import fs from "fs/promises"
 import path from "path"
-import { DateTime, Effect, Layer, Stream } from "effect"
+import { DateTime, Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { Money } from "@opencode/schema/money"
 import { Shell } from "@opencode/schema/shell"
@@ -16,6 +16,7 @@ import { Hash } from "@opencode/util/hash"
 import { Bus } from "@opencode/core/bus"
 import { EventTable } from "@opencode/core/event/sql"
 import { Instructions } from "@opencode/core/instructions/index"
+import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { Project } from "@opencode/core/project"
@@ -56,6 +57,7 @@ const it = testEffect(
       Session.node,
       SessionTransfer.node,
       InstructionEntry.node,
+      Job.node,
     ]),
     [
       Bus.node.replace(Bus.configured({ persist: true })),
@@ -1392,6 +1394,40 @@ describe("SessionTransfer", () => {
       })
 
       expect((yield* transfer.export({ sessionID: source.id })).messages).toMatchObject([Expected.user("Settled")])
+    }),
+  )
+
+  it.effect("removing a session does not erase a same-ID job now owned by another session", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const jobs = yield* Job.Service
+      const source = yield* sessions.create({ location })
+      const other = yield* sessions.create({ location })
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const start = (id: string, sessionID: Session.ID, cancel?: Effect.Effect<void>) => jobs.start({
+        id,
+        type: "shell",
+        recovery: { kind: "shell", sessionID, shellID: id, command: "fixture" },
+        background: true,
+        run: Effect.never,
+        cancel,
+      })
+      yield* start("remove-pause", source.id, Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))))
+      const original = yield* start("remove-owner-fixture", source.id)
+      const deleting = yield* sessions.remove(source.id).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      const successor = yield* jobs.cancel(original.id).pipe(
+        Effect.andThen(start(original.id, other.id)),
+        Effect.ensuring(Deferred.succeed(release, undefined)),
+      )
+      yield* Fiber.join(deleting)
+      expect(yield* sessions.get(source.id).pipe(Effect.flip)).toMatchObject({ _tag: "Session.NotFoundError" })
+      expect(yield* jobs.get(successor.id)).toMatchObject({ status: "running", notificationID: successor.notificationID })
+      expect((yield* jobs.pendingBackground).filter((job) => job.id === successor.id)).toMatchObject([
+        { notificationID: successor.notificationID, status: "running" },
+      ])
+      expect(successor.notificationID).not.toBe(original.notificationID)
     }),
   )
 

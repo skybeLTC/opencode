@@ -549,6 +549,41 @@ describe("Job", () => {
     }),
   )
 
+  it.live("cancelSession preserves replacements in both its cancel loop and final cleanup", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const sessionID = SessionSchema.ID.make("ses_cleanup_replacement")
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const start = (id: string, cancel?: Effect.Effect<void>) => jobs.start({
+        id,
+        type: "shell",
+        background: true,
+        recovery: { kind: "shell", sessionID, shellID: id, command: "fixture" },
+        run: Effect.never,
+        cancel,
+      })
+      const first = yield* start("cleanup-first", Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))))
+      const second = yield* start("cleanup-second")
+      const clearing = yield* jobs.cancelSession(sessionID).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      const replacements = yield* Effect.gen(function* () {
+        // The first is already cancelled; the second has not been reached by cancelSession.
+        const nextFirst = yield* start(first.id)
+        yield* jobs.cancel(second.id)
+        const nextSecond = yield* start(second.id)
+        return [nextFirst, nextSecond]
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      expect(yield* Fiber.join(clearing)).toMatchObject([{ id: first.id, notificationID: first.notificationID }])
+      for (const job of replacements)
+        expect(yield* jobs.get(job.id)).toMatchObject({ status: "running", notificationID: job.notificationID })
+      expect(yield* jobs.pendingBackground).toEqual(expect.arrayContaining(replacements.map((job) =>
+        expect.objectContaining({ id: job.id, notificationID: job.notificationID, status: "running" }),
+      )))
+      expect((yield* jobs.pendingBackground).filter((job) => job.notificationID === first.notificationID || job.notificationID === second.notificationID)).toEqual([])
+    }),
+  )
+
   it.live("does not restore a consumed background row when its running work settles", () =>
     Effect.gen(function* () {
       const jobs = yield* Job.Service

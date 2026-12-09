@@ -1,6 +1,6 @@
 export * as Job from "./job.js"
 
-import { and, asc, eq, exists, isNull, or } from "drizzle-orm"
+import { and, asc, eq, exists, inArray, isNull, or } from "drizzle-orm"
 import {
   Array,
   Cause,
@@ -21,6 +21,7 @@ import { Event } from "@opencode/schema/job"
 import type { Info as JobInfo } from "@opencode/schema/job"
 import { Bus } from "./bus.js"
 import { Database } from "./database/database.js"
+import { DatabaseBatch } from "./database/batch.js"
 import { JobList } from "./job/list.js"
 import { type Recovery, RecoverySchema } from "./job/recovery.js"
 import { JobTable } from "./job/sql.js"
@@ -608,22 +609,36 @@ export const make = Effect.gen(function* () {
   const cancel: Interface["cancel"] = Effect.fn("Job.cancel")((id, generation) => cancelInternal(id, true, generation))
 
   const cancelSession: Interface["cancelSession"] = Effect.fn("Job.cancelSession")(function* (sessionID) {
-    const ids = [...(yield* SynchronizedRef.get(state.jobs)).values()]
-      .filter((job) => job.info.status === "running" && matchesSession(job, sessionID))
-      .map((job) => job.info.id)
-    const cancelled = yield* Effect.forEach(ids, (id) => cancelInternal(id, false))
-    yield* db
-      .delete(JobTable)
-      .where(or(eq(JobTable.session_id, sessionID), eq(JobTable.child_session_id, sessionID)))
-      .run()
-      .pipe(Effect.orDie)
-    yield* SynchronizedRef.update(state.jobs, (jobs) => {
+    const match = or(eq(JobTable.session_id, sessionID), eq(JobTable.child_session_id, sessionID))
+    const initial = yield* SynchronizedRef.modifyEffect(state.jobs, (jobs) =>
+      db.select({ notice: JobTable.notification_id }).from(JobTable).where(match).all().pipe(
+        Effect.orDie,
+        Effect.map((rows) => [{
+          notices: rows.map((row) => row.notice),
+          live: [...jobs.values()].filter((job) => matchesSession(job, sessionID)),
+        }, jobs] as const),
+      ),
+    )
+    const cancelled = yield* Effect.forEach(
+      initial.live.filter((job) => job.info.status === "running"),
+      (job) => cancelInternal(job.info.id, false, job.generation),
+    )
+    // Cancel hooks may start new work. Only remove the generations and durable notices we observed.
+    yield* SynchronizedRef.modifyEffect(state.jobs, (jobs) => Effect.gen(function* () {
+      const notices = new Set(initial.notices)
       const next = new Map(jobs)
-      for (const [id, job] of jobs) {
-        if (matchesSession(job, sessionID)) next.delete(id)
+      for (const job of initial.live) {
+        const current = next.get(job.info.id)
+        if (current?.generation !== job.generation || current.info.status === "running") continue
+        if (current.info.notificationID) notices.add(current.info.notificationID)
+        next.delete(job.info.id)
       }
-      return next
-    })
+      for (const job of next.values()) if (job.info.notificationID) notices.delete(job.info.notificationID)
+      yield* db.transaction(() => Effect.forEach(DatabaseBatch.batches([...notices], 1, 2), (batch) =>
+        db.delete(JobTable).where(and(match, inArray(JobTable.notification_id, batch))).run(), { discard: true },
+      )).pipe(Effect.orDie)
+      return [undefined, next] as const
+    }))
     return cancelled.filter((info): info is Info => info !== undefined)
   })
 
