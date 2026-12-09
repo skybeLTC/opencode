@@ -257,6 +257,8 @@ export interface Interface {
   readonly background: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly resume: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError | SessionRunner.RunError>
   readonly interrupt: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
+  /** Internal tree tool: interrupt the Sessions in one pre-stop membership snapshot. */
+  readonly interruptTree: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly synthetic: (
     input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },
   ) => ReturnType<Session.Handle["synthetic"]>
@@ -569,6 +571,28 @@ const layer = Layer.effect(
       resume: (sessionID) => sessions.forSession(sessionID).resume(),
       synthetic: (input) => sessions.forSession(input.sessionID).synthetic(input),
       interrupt: (sessionID, options) => sessions.forSession(sessionID).interrupt(options),
+      interruptTree: Effect.fn("Session.interruptTree")(function* (sessionID) {
+        // Capture membership before cancelling anything: stops can change the ordering of child pages.
+        const targets = yield* db
+          .transaction(() => Effect.gen(function* () {
+            const stack = [sessionID]
+            const selected = new Set<SessionSchema.ID>()
+            while (stack.length > 0) {
+              const id = stack.pop()!
+              if (selected.has(id)) continue
+              selected.add(id)
+              const children = yield* store.list({ parentID: id })
+              for (const child of children.toReversed()) stack.push(child.id)
+            }
+            return selected
+          }), { behavior: "deferred" })
+          .pipe(Effect.orDie)
+        yield* Effect.forEach(targets, Effect.fnUntraced(function* (id) {
+          yield* jobs.cancelSession(id)
+          yield* result.interrupt(id)
+          yield* jobs.cancelSession(id)
+        }), { discard: true })
+      }),
       revert: {
         stage: (input) => sessions.forSession(input.sessionID).revert.stage(input),
         clear: (sessionID) => sessions.forSession(sessionID).revert.clear(),
