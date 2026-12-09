@@ -595,6 +595,43 @@ describe("SessionRunCoordinator", () => {
     }),
   )
 
+  it.effect("an interrupted stopping waiter never owns the execution or starts a resume", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const cleanupStarted = yield* Deferred.make<void>()
+      const releaseCleanup = yield* Deferred.make<void>()
+      let runs = 0
+      let onInterruptCalls = 0
+      const coordinator = yield* SessionRunCoordinator.make<string, never, "user">({
+        drain: () => Effect.suspend(() => {
+          if (++runs !== 1) return Effect.void
+          return Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(cleanupStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseCleanup)),
+            )),
+          )
+        }),
+      })
+      yield* coordinator.wake("session")
+      yield* Deferred.await(started)
+      expect(yield* coordinator.interrupt("session", "user")).toBe(true)
+      yield* Deferred.await(cleanupStarted)
+      yield* Effect.gen(function* () {
+        const waiter = yield* coordinator.run("session", () => Effect.sync(() => { onInterruptCalls++ }))
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        const exit = yield* Fiber.interrupt(waiter).pipe(Effect.andThen(Fiber.await(waiter)))
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        expect(onInterruptCalls).toBe(0)
+        expect(yield* coordinator.isActive("session")).toBe(true)
+        // A new wake admitted during cleanup still starts a second execution.
+        yield* coordinator.wake("session")
+      }).pipe(Effect.ensuring(Deferred.succeed(releaseCleanup, undefined)))
+      yield* coordinator.awaitIdle("session")
+      expect(runs).toBe(2)
+    }),
+  )
+
   it.effect("starts one follow-up when a wake races with failure", () =>
     Effect.gen(function* () {
       const gate = yield* Deferred.make<void>()
