@@ -1,6 +1,7 @@
 export * as SessionRunCoordinator from "./run-coordinator.js"
 
 import { Deferred, Effect, Exit, Fiber, FiberSet, Scope } from "effect"
+import { CurrentExecutionPeriod, ExecutionPeriod } from "./execution-period.js"
 import type { Promotable } from "./inbox.js"
 
 /** Serializes execution for each key while allowing different keys to run concurrently. */
@@ -11,6 +12,7 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly draining: Effect.Effect<ReadonlySet<Key>>
   /** Checks ownership for one key, including cleanup and terminal settlement. */
   readonly isActive: (key: Key) => Effect.Effect<boolean>
+  readonly periods: (keys: ReadonlySet<Key>) => Effect.Effect<ReadonlyMap<Key, ExecutionPeriod>>
   /** Starts an execution while idle, or joins the active execution and returns its exit. */
   readonly run: (key: Key, onInterrupt?: OnInterrupt<Reason>) => Effect.Effect<void, E>
   /** Rings the doorbell: an idle key starts an execution; an active one drains again before settling. */
@@ -22,6 +24,7 @@ export interface Coordinator<Key, E, Reason = never> {
    * interrupted.
    */
   readonly interrupt: (key: Key, reason?: Reason) => Effect.Effect<boolean>
+  readonly interruptPeriod: (key: Key, period: ExecutionPeriod, reason?: Reason) => Effect.Effect<boolean>
   /** Why the key's execution is being stopped, once `interrupt` stopped it; undefined for teardown or when running. */
   readonly interruption: (key: Key) => Reason | undefined
   /** Resolves once no execution is active for the key. Returns immediately when already idle and never starts work. */
@@ -39,6 +42,7 @@ type OnInterrupt<Reason> = (stopOwned: (reason: Reason) => Effect.Effect<boolean
  * with this execution's exit.
  */
 type Execution<E, Reason> = {
+  readonly period: ExecutionPeriod
   readonly done: Deferred.Deferred<void, E>
   owner?: Fiber.Fiber<void>
   scope: Promotable
@@ -87,6 +91,7 @@ export const make = <Key, E, Reason = never>(options: {
 
     const start = (key: Key, force: boolean, scope: Promotable) => {
       const execution: Execution<E, Reason> = {
+        period: new ExecutionPeriod(),
         done: Deferred.makeUnsafe<void, E>(),
         scope,
         stopping: false,
@@ -107,6 +112,7 @@ export const make = <Key, E, Reason = never>(options: {
           Effect.onExit((exit) => Effect.sync(() => settle(key, execution, exit))),
           Effect.exit,
           Effect.asVoid,
+          Effect.provideService(CurrentExecutionPeriod, execution.period),
         ),
       )
       return execution
@@ -191,9 +197,21 @@ export const make = <Key, E, Reason = never>(options: {
       active: Effect.sync(() => new Set(executions.keys())),
       draining,
       isActive,
+      periods: (keys) => Effect.sync(() => {
+        const result = new Map<Key, ExecutionPeriod>()
+        for (const key of keys) {
+          const execution = executions.get(key)
+          if (execution) result.set(key, execution.period)
+        }
+        return result
+      }),
       run,
       wake,
       interrupt,
+      interruptPeriod: (key, period, reason) => Effect.suspend(() => {
+        const execution = executions.get(key)
+        return execution?.period === period ? interrupt(key, reason, execution) : Effect.succeed(false)
+      }),
       interruption,
       awaitIdle,
     }

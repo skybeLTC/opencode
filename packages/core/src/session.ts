@@ -587,11 +587,10 @@ const layer = Layer.effect(
             return selected
           }), { behavior: "deferred" })
           .pipe(Effect.orDie)
-        yield* Effect.forEach(targets, Effect.fnUntraced(function* (id) {
-          yield* jobs.cancelSession(id)
-          yield* result.interrupt(id)
-          yield* jobs.cancelSession(id)
-        }), { discard: true })
+        const stop = yield* jobs.captureTreeStop(targets, execution.periods(targets))
+        yield* stop.cancelInitial
+        yield* Effect.forEach(stop.periods, ([id, period]) => execution.interruptPeriod(id, period), { discard: true })
+        yield* stop.cancelLate
       }),
       revert: {
         stage: (input) => sessions.forSession(input.sessionID).revert.stage(input),

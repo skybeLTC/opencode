@@ -122,6 +122,7 @@ const execution = (llmClient: Layer.Layer<LLMClientService>) =>
           sessionRunner.drain({ sessionID, at: { _tag: "Fresh", forced: force } }).pipe(Effect.asVoid),
       })
       return SessionExecution.Service.of({
+        ...SessionExecution.noOwnedPeriods,
         active: coordinator.active,
         isActive: coordinator.isActive,
         resume: (id) => coordinator.run(id),

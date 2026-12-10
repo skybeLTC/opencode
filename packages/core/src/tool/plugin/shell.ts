@@ -513,11 +513,11 @@ export const Plugin = {
                     return output
                   }
 
-                  const { job, settled } = yield* startJob(jobs, shell, {
-                    sessionID: context.sessionID,
-                    info,
-                    timeout: () => finalTimeout,
-                  })
+                   const { job, settled } = yield* startJob(jobs, shell, {
+                     sessionID: context.sessionID,
+                     info,
+                     timeout: () => finalTimeout,
+                   }).pipe(Effect.onInterrupt(() => shell.stop(info.id, "killed").pipe(Effect.ignore)))
                   // Stopped while the command was starting: stop it now.
                   if (yield* Deferred.isDone(stopped)) return yield* cancelled(info, job.id)
 

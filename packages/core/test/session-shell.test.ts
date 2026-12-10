@@ -46,6 +46,7 @@ const executionLayer = Layer.effect(
       drain: () => Deferred.succeed(control.started, undefined).pipe(Effect.andThen(Deferred.await(control.release))),
     })
     return SessionExecution.Service.of({
+      ...SessionExecution.noOwnedPeriods,
       active: coordinator.active,
       isActive: coordinator.isActive,
       resume: (id) => coordinator.run(id),

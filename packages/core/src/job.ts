@@ -1,6 +1,6 @@
 export * as Job from "./job.js"
 
-import { and, asc, eq, exists, inArray, isNull, or } from "drizzle-orm"
+import { and, asc, eq, exists, inArray, isNull, or, type SQL } from "drizzle-orm"
 import {
   Array,
   Cause,
@@ -28,6 +28,7 @@ import { JobTable } from "./job/sql.js"
 import { SessionMessage } from "./session/message.js"
 import { SessionInboxTable, SessionTable } from "./session/sql.js"
 import { SessionSchema } from "./session/schema.js"
+import { CurrentExecutionPeriod, type ExecutionPeriod } from "./session/execution-period.js"
 
 export type { Recovery }
 
@@ -89,6 +90,7 @@ type Active = {
   backgrounded: Deferred.Deferred<Info>
   scope: Scope.Closeable
   generation: number
+  launchingPeriod?: ExecutionPeriod
   blockingSessions: Map<SessionSchema.ID, number>
   isBackgrounded: boolean
   settling: boolean
@@ -178,6 +180,14 @@ export interface Interface {
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
   readonly cancel: (id: string, expectedGeneration?: number) => Effect.Effect<Info | undefined>
   readonly cancelSession: (sessionID: SessionSchema.ID) => Effect.Effect<Info[]>
+  readonly captureTreeStop: (
+    ids: ReadonlySet<SessionSchema.ID>,
+    periods: Effect.Effect<ReadonlyMap<SessionSchema.ID, ExecutionPeriod>>,
+  ) => Effect.Effect<{
+    readonly periods: ReadonlyMap<SessionSchema.ID, ExecutionPeriod>
+    readonly cancelInitial: Effect.Effect<void>
+    readonly cancelLate: Effect.Effect<void>
+  }>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
   readonly backgroundJobs: Effect.Effect<readonly JobList.Item[]>
@@ -378,7 +388,10 @@ export const make = Effect.gen(function* () {
     return snapshot(job)
   })
 
+  // Keep the cutoff as long as a tool or its finalizer can still carry the old period.
+  const stoppedPeriods = new WeakSet<ExecutionPeriod>()
   const start: Interface["start"] = Effect.fnUntraced(function* (input) {
+    const launchingPeriod = yield* CurrentExecutionPeriod
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const started_at = yield* Clock.currentTimeMillis
@@ -386,7 +399,8 @@ export const make = Effect.gen(function* () {
         const backgrounded = yield* Deferred.make<Info>()
         const result = yield* SynchronizedRef.modifyEffect(
           state.jobs,
-          Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [StartResult, Map<string, Active>]> {
+          Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [StartResult | undefined, Map<string, Active>]> {
+            if (launchingPeriod && stoppedPeriods.has(launchingPeriod)) return [undefined, jobs]
             const existing = jobs.get(input.id)
             // A settling generation is already reporting; new work starts a fresh generation.
             if (existing?.info.status === "running" && !existing.settling) {
@@ -410,7 +424,8 @@ export const make = Effect.gen(function* () {
               done,
               backgrounded,
               scope,
-              generation: yield* Ref.updateAndGet(state.generations, (generation) => generation + 1),
+               generation: yield* Ref.updateAndGet(state.generations, (generation) => generation + 1),
+               launchingPeriod,
               blockingSessions: new Map<SessionSchema.ID, number>(),
               isBackgrounded: input.background === true,
               settling: false,
@@ -426,6 +441,7 @@ export const make = Effect.gen(function* () {
             return [{ info: snapshot(job), job }, new Map(jobs).set(input.id, job)]
           }),
         )
+        if (!result) return yield* Effect.interrupt
         if ("job" in result && result.job.isBackgrounded) yield* updated(listed(result.info, result.job.recovery))
         if ("job" in result) {
           const job = result.job
@@ -608,17 +624,7 @@ export const make = Effect.gen(function* () {
 
   const cancel: Interface["cancel"] = Effect.fn("Job.cancel")((id, generation) => cancelInternal(id, true, generation))
 
-  const cancelSession: Interface["cancelSession"] = Effect.fn("Job.cancelSession")(function* (sessionID) {
-    const match = or(eq(JobTable.session_id, sessionID), eq(JobTable.child_session_id, sessionID))
-    const initial = yield* SynchronizedRef.modifyEffect(state.jobs, (jobs) =>
-      db.select({ notice: JobTable.notification_id }).from(JobTable).where(match).all().pipe(
-        Effect.orDie,
-        Effect.map((rows) => [{
-          notices: rows.map((row) => row.notice),
-          live: [...jobs.values()].filter((job) => matchesSession(job, sessionID)),
-        }, jobs] as const),
-      ),
-    )
+  const cancelObserved = Effect.fnUntraced(function* (initial: { notices: Iterable<SessionMessage.ID>; live: readonly Active[] }, match?: SQL) {
     const cancelled = yield* Effect.forEach(
       initial.live.filter((job) => job.info.status === "running"),
       (job) => cancelInternal(job.info.id, false, job.generation),
@@ -640,6 +646,47 @@ export const make = Effect.gen(function* () {
       return [undefined, next] as const
     }))
     return cancelled.filter((info): info is Info => info !== undefined)
+  })
+
+  const cancelSession: Interface["cancelSession"] = Effect.fn("Job.cancelSession")(function* (sessionID) {
+    const match = or(eq(JobTable.session_id, sessionID), eq(JobTable.child_session_id, sessionID))
+    const initial = yield* SynchronizedRef.modifyEffect(state.jobs, (jobs) =>
+      db.select({ notice: JobTable.notification_id }).from(JobTable).where(match).all().pipe(
+        Effect.orDie,
+        Effect.map((rows) => [{
+          notices: rows.map((row) => row.notice),
+          live: [...jobs.values()].filter((job) => matchesSession(job, sessionID)),
+        }, jobs] as const),
+      ),
+    )
+    return yield* cancelObserved(initial, match)
+  })
+
+  const captureTreeStop: Interface["captureTreeStop"] = Effect.fn("Job.captureTreeStop")(function* (ids, capturePeriods) {
+    const initial = yield* SynchronizedRef.modifyEffect(state.jobs, (jobs) => Effect.gen(function* () {
+      const periods = yield* capturePeriods
+      const live = new Set<Active>()
+      for (const id of ids) for (const job of jobs.values()) if (matchesSession(job, id)) live.add(job)
+      const rows = yield* db.transaction(() => Effect.forEach(DatabaseBatch.batches([...ids], 2, 0), (batch) =>
+        db.select({ notice: JobTable.notification_id }).from(JobTable)
+          .where(or(inArray(JobTable.session_id, batch), inArray(JobTable.child_session_id, batch))).all(),
+      ), { behavior: "deferred" }).pipe(Effect.orDie)
+      return [{ periods, live: [...live], notices: rows.flatMap((batch) => batch.map((row) => row.notice)) }, jobs] as const
+    }))
+    const selected = new Set(initial.periods.values())
+    return {
+      periods: initial.periods,
+      cancelInitial: cancelObserved(initial).pipe(Effect.asVoid),
+      cancelLate: Effect.gen(function* () {
+        if (selected.size === 0) return
+        const live = yield* SynchronizedRef.modifyEffect(state.jobs, (jobs) => Effect.sync(() => {
+          // An old-period start either registers before this snapshot or is interrupted before reuse or insertion.
+          for (const period of selected) stoppedPeriods.add(period)
+          return [[...jobs.values()].filter((job) => job.launchingPeriod !== undefined && selected.has(job.launchingPeriod)), jobs] as const
+        }))
+        yield* cancelObserved({ live, notices: [] })
+      }),
+    }
   })
 
   const pendingBackground: Interface["pendingBackground"] = Effect.gen(function* () {
@@ -825,6 +872,7 @@ export const make = Effect.gen(function* () {
     backgroundAll,
     cancel,
     cancelSession,
+    captureTreeStop,
     pendingBackground,
     runningBackground,
     backgroundJobs: JobList.read(db, state.jobs),

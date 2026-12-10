@@ -11,6 +11,7 @@ import { SessionEvent } from "./event.js"
 import { SessionInbox } from "./inbox.js"
 import { SubagentReport } from "./execution/subagent-report.js"
 import { SessionRunCoordinator } from "./run-coordinator.js"
+import type { ExecutionPeriod } from "./execution-period.js"
 import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
@@ -22,6 +23,8 @@ export interface Interface {
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  readonly periods: (ids: ReadonlySet<SessionSchema.ID>) => Effect.Effect<ReadonlyMap<SessionSchema.ID, ExecutionPeriod>>
+  readonly interruptPeriod: (sessionID: SessionSchema.ID, period: ExecutionPeriod) => Effect.Effect<boolean>
   /** Starts execution while idle or joins the active execution. */
   readonly resume: (sessionID: SessionSchema.ID, options?: {
     readonly cancelledByCaller: () => boolean
@@ -48,6 +51,11 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionExecution") {}
 
 type InterruptReason = "user" | "shutdown"
+
+export const noOwnedPeriods = {
+  periods: () => Effect.succeed(new Map<SessionSchema.ID, ExecutionPeriod>()),
+  interruptPeriod: () => Effect.succeed(false),
+}
 
 export function terminal(exit: Exit.Exit<void, SessionRunner.RunError>, reason?: InterruptReason) {
   if (Exit.isSuccess(exit)) return { type: "succeeded" as const }
@@ -182,6 +190,12 @@ export const layer = Layer.effect(
     return Service.of({
       active: coordinator.active,
       isActive: coordinator.isActive,
+      periods: coordinator.periods,
+      interruptPeriod: (sessionID, period) => db.transaction(() => Effect.gen(function* () {
+        if (!(yield* coordinator.interruptPeriod(sessionID, period, "user"))) return false
+        yield* SessionInbox.retireWakes(db, sessionID)
+        return true
+      })).pipe(Effect.orDie, Effect.uninterruptible),
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
           // The user stops pending doorbells along with the current execution. Serialize
@@ -247,6 +261,7 @@ export const node = makeGlobalNode({
 export const noopLayer = Layer.succeed(
   Service,
   Service.of({
+    ...noOwnedPeriods,
     active: Effect.succeed(new Set()),
     isActive: () => Effect.succeed(false),
     resume: () => Effect.void,

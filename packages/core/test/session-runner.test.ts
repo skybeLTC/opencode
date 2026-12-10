@@ -484,6 +484,7 @@ const layer = Layer.unwrap(
           drain: (sessionID, force) => drain(sessionID, { _tag: "Fresh", forced: force }),
         })
         return SessionExecution.Service.of({
+           ...SessionExecution.noOwnedPeriods,
           active: coordinator.active,
           isActive: coordinator.isActive,
           resume: (id) => coordinator.run(id),
