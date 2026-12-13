@@ -11,7 +11,7 @@ import { SessionEvent } from "./event.js"
 import { SessionInbox } from "./inbox.js"
 import { SubagentReport } from "./execution/subagent-report.js"
 import { SessionRunCoordinator } from "./run-coordinator.js"
-import type { ExecutionPeriod } from "./execution-period.js"
+import { type ExecutionPeriod, SubagentPromptPeriod } from "./execution-period.js"
 import { SessionRunner } from "./runner/index.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
@@ -231,7 +231,9 @@ export const layer = Layer.effect(
           })).pipe(Effect.orDie)
         }))
       },
-      wake: coordinator.wake,
+      wake: (sessionID) => SubagentPromptPeriod.pipe(
+        Effect.flatMap((launchingPeriod) => coordinator.wake(sessionID, "input", launchingPeriod)),
+      ),
       awaitIdle: coordinator.awaitIdle,
     })
   }),

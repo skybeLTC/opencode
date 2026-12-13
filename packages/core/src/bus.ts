@@ -112,6 +112,11 @@ export interface PublishOptions<E = never> {
   readonly commit?: (seq: number) => Effect.Effect<void, E>
 }
 
+export interface SinglePublishOptions<E = never> extends PublishOptions<E> {
+  /** Synchronous veto or release for one top-level SQL commit. Never serialized or replayed. */
+  readonly commitDecision?: () => (() => void) | undefined
+}
+
 export type PublishInput<D extends Event.DurableDefinition = Event.DurableDefinition, E = never> = readonly [
   definition: D,
   data: Event.Data<D>,
@@ -165,7 +170,7 @@ export interface Interface {
   readonly publish: <D extends Event.Definition, E = never>(
     definition: D,
     data: Event.Data<D>,
-    options?: PublishOptions<E>,
+    options?: SinglePublishOptions<E>,
   ) => Effect.Effect<Event.Payload<D>, E>
   readonly publishAll: <const I extends readonly [AnyPublishInput, ...AnyPublishInput[]]>(
     events: I,
@@ -301,6 +306,16 @@ export function configured(options?: Options) {
           }),
         )
 
+        const routeAndWakeDurable = (committed: { readonly aggregateID: string; readonly route: () => void }) =>
+          Effect.gen(function* () {
+            committed.route()
+            yield* Effect.forEach(
+              pubsub.durable.get(committed.aggregateID) ?? [],
+              (wake) => PubSub.publish(wake, undefined),
+              { discard: true },
+            )
+          })
+
         function commitDurableEvent<E = never>(
           definition: Event.Definition,
           event: Event.Payload,
@@ -310,7 +325,7 @@ export function configured(options?: Options) {
             readonly ownerID?: string
             readonly strictOwner?: boolean
           },
-          commit?: (seq: number) => Effect.Effect<void, E>,
+          options?: SinglePublishOptions<E>,
         ) {
           return Effect.gen(function* () {
             const durable = definition.durable
@@ -324,13 +339,18 @@ export function configured(options?: Options) {
                 }),
               )
             }
-            const list = projectors.get(versionedType(definition.type, durable.version)) ?? []
+             const list = projectors.get(versionedType(definition.type, durable.version)) ?? []
+             const decision = options?.commitDecision
             return yield* Effect.uninterruptible(
               Effect.gen(function* () {
-                const committed = yield* db
+                 let release: (() => void) | undefined
+                 const settle = Effect.sync(() => release?.())
+                 const transaction = db
                   .transaction(
                     () =>
-                      Effect.gen(function* () {
+                       Effect.gen(function* () {
+                         // Register first so a later SQL afterCommit callback cannot keep the decision open.
+                         if (decision) yield* db.$client.afterCommit(settle)
                         const row = yield* db
                           .select({ seq: EventSequenceTable.seq, ownerID: EventSequenceTable.owner_id })
                           .from(EventSequenceTable)
@@ -415,7 +435,7 @@ export function configured(options?: Options) {
                         for (const projector of list) {
                           yield* projector(committed)
                         }
-                        if (commit) yield* commit(seq)
+                         if (options?.commit) yield* options.commit(seq)
                         yield* db
                           .insert(EventSequenceTable)
                           .values([{ aggregate_id: aggregateID, seq, owner_id: input?.ownerID }])
@@ -443,19 +463,19 @@ export function configured(options?: Options) {
                             ])
                             .run()
                             .pipe(Effect.orDie)
-                        return { aggregateID, seq, event: committed, route }
+                         if (decision) {
+                           release = decision()
+                           if (!release) return yield* Effect.interrupt
+                         }
+                         return { aggregateID, seq, event: committed, route }
                       }),
                     { behavior: "immediate" },
                   )
-                  .pipe(Effect.catchIf(isSqlError, Effect.die))
-                if (committed) {
-                  committed.route()
-                  yield* Effect.forEach(
-                    pubsub.durable.get(committed.aggregateID) ?? [],
-                    (wake) => PubSub.publish(wake, undefined),
-                    { discard: true },
-                  )
-                }
+                   .pipe(Effect.catchIf(isSqlError, Effect.die))
+                 const committed = yield* (decision ? transaction.pipe(Effect.ensuring(settle)) : transaction)
+                // A nested publication still has the caller's transaction semantics. For a top-level write the
+                // transaction above has already committed; do not move route/wake into the SQL callback.
+                if (committed) yield* routeAndWakeDurable(committed)
                 return committed
               }),
             )
@@ -465,25 +485,29 @@ export function configured(options?: Options) {
         function publishEvent<D extends Event.Definition, E>(
           definition: D,
           event: Event.Payload<D>,
-          commit?: PublishOptions<E>["commit"],
+          options?: SinglePublishOptions<E>,
         ) {
           return Effect.gen(function* () {
-            if (!definition.durable && commit)
+            if (!definition.durable && (options?.commit || options?.commitDecision))
               return yield* Effect.die(
                 new InvalidDurableEventError({
                   type: event.type,
                   message: "Local commit hooks require a durable event",
                 }),
               )
+            if (options?.commitDecision && Option.isSome(yield* Effect.serviceOption(db.$client.transactionService)))
+              return yield* Effect.die(new InvalidDurableEventError({
+                type: event.type, message: "Commit decisions require a top-level transaction",
+              }))
             if (definition.durable) {
               const aggregateID = (event.data as Record<string, unknown>)[definition.durable.aggregate]
               if (typeof aggregateID !== "string")
-                return yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit).pipe(
+                 return yield* commitDurableEvent(definition, event as Event.Payload, undefined, options).pipe(
                   Effect.as(event),
                 )
               return yield* durableLocks.withLock(aggregateID)(
                 Effect.gen(function* () {
-                  const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit)
+                   const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, options)
                   if (!committed) return event
                   event = committed.event as Event.Payload<D>
                   yield* notify(event as Event.Payload, true)
@@ -547,11 +571,11 @@ export function configured(options?: Options) {
         function publish<D extends Event.Definition, E = never>(
           definition: D,
           data: Event.Data<D>,
-          options?: PublishOptions<E>,
+          options?: SinglePublishOptions<E>,
         ) {
           return Effect.gen(function* () {
             const event = (yield* makePayload(definition, data, options)) as Event.Payload<D>
-            return yield* publishEvent(definition, event, options?.commit)
+            return yield* publishEvent(definition, event, options)
           })
         }
 

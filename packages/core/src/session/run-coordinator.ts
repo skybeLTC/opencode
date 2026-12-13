@@ -16,7 +16,7 @@ export interface Coordinator<Key, E, Reason = never> {
   /** Starts an execution while idle, or joins the active execution and returns its exit. */
   readonly run: (key: Key, onInterrupt?: OnInterrupt<Reason>) => Effect.Effect<void, E>
   /** Rings the doorbell: an idle key starts an execution; an active one drains again before settling. */
-  readonly wake: (key: Key, scope?: Promotable) => Effect.Effect<void>
+  readonly wake: (key: Key, scope?: Promotable, launchingPeriod?: ExecutionPeriod) => Effect.Effect<void>
   /**
    * Stops the active execution and clears its doorbell. No-op when idle. Resolves once the
    * interruption is accepted, not when cleanup settles: the execution fiber finishes its
@@ -140,8 +140,9 @@ export const make = <Key, E, Reason = never>(options: {
         ))
       })
 
-    const wake = (key: Key, scope: Promotable = "input") =>
+    const wake = (key: Key, scope: Promotable = "input", launchingPeriod?: ExecutionPeriod) =>
       Effect.sync(() => {
+        if (launchingPeriod?.launchCloseRequested) return
         const execution = executions.get(key)
         if (execution !== undefined) {
           // Coalesced wakes keep the widest scope: "input" subsumes "steer".

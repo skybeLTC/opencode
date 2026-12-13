@@ -21,6 +21,7 @@ import {
 } from "@opencode/schema/session-inbox"
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
+import { SubagentPromptPeriod } from "./execution-period.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { SessionEvent } from "./event.js"
 import { SessionBlob } from "./blob.js"
@@ -223,12 +224,13 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
   }) {
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
     if (existing !== undefined) return existing
+    const launchingPeriod = yield* SubagentPromptPeriod
     const admitted = yield* bus
       .publish(SessionEvent.InboxEnqueued, {
         inboxID: request.id,
         sessionID: request.sessionID,
         item: request.item,
-      })
+      }, launchingPeriod ? { commitDecision: () => launchingPeriod.beginAdmissionCommit() } : undefined)
       .pipe(
         Effect.map((event) =>
           Info.make({

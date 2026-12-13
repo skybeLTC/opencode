@@ -978,7 +978,7 @@ describe("SubagentTool reporting", () => {
 })
 
 describe("SubagentJob cancellation", () => {
-  it.live("interrupts the child only for an explicit cancel and preserves shutdown claims", () =>
+  it.live("passes explicit Job cancellation but not teardown to the execution waiter", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
       const scope = yield* Scope.make()
@@ -986,30 +986,18 @@ describe("SubagentJob cancellation", () => {
       const shutdownStarted = yield* Deferred.make<void>()
       const cancelChild = Session.ID.make("ses_job_cancel_child")
       const shutdownChild = Session.ID.make("ses_job_shutdown_child")
-      const interrupts: Session.ID[] = []
-      const interrupted = new Set<Session.ID>()
-      const claimed = new Set<Session.ID>()
+      const interrupted = new Map<Session.ID, boolean | undefined>()
       const execution = SessionExecution.Service.of({
          ...SessionExecution.noOwnedPeriods,
         active: Effect.succeed(new Set<Session.ID>()),
         isActive: () => Effect.succeed(false),
-        resume: (sessionID) =>
-          Effect.sync(() => claimed.add(sessionID)).pipe(
-            Effect.andThen(
-              sessionID === cancelChild
-                ? Deferred.succeed(cancelStarted, undefined)
-                : Deferred.succeed(shutdownStarted, undefined),
-            ),
+        resume: (sessionID, options) =>
+          Deferred.succeed(sessionID === cancelChild ? cancelStarted : shutdownStarted, undefined).pipe(
             Effect.andThen(Effect.never),
-            Effect.onInterrupt(() => Effect.sync(() => interrupted.add(sessionID))),
+            Effect.onInterrupt(() => Effect.sync(() => { interrupted.set(sessionID, options?.cancelledByCaller()) })),
           ),
         wake: () => Effect.void,
-        interrupt: (sessionID) =>
-          Effect.sync(() => {
-            interrupts.push(sessionID)
-            claimed.delete(sessionID)
-            return true
-          }),
+        interrupt: () => Effect.die("Job cancellation must not interrupt whichever Session generation is current"),
         awaitIdle: () => Effect.void,
       })
       const jobs = yield* Job.make.pipe(Scope.provide(scope), Effect.provideService(Database.Service, database))
@@ -1032,17 +1020,13 @@ describe("SubagentJob cancellation", () => {
       yield* subagents.start(recovery("ses_job_cancel_parent", cancelChild))
       yield* Deferred.await(cancelStarted)
       yield* jobs.cancel(cancelChild)
-      expect(interrupted.has(cancelChild)).toBe(true)
-      expect(interrupts).toEqual([cancelChild])
-      expect(claimed.has(cancelChild)).toBe(false)
+      expect([...interrupted]).toEqual([[cancelChild, true]])
 
-      // A server shutdown interrupts the job fiber but must not release the child's claim.
+      // Teardown interrupts the job waiter without classifying it as an explicit cancel.
       yield* subagents.start(recovery("ses_job_shutdown_parent", shutdownChild))
       yield* Deferred.await(shutdownStarted)
       yield* Scope.close(scope, Exit.void)
-      expect(interrupted.has(shutdownChild)).toBe(true)
-      expect(interrupts).toEqual([cancelChild])
-      expect(claimed.has(shutdownChild)).toBe(true)
+      expect([...interrupted]).toEqual([[cancelChild, true], [shutdownChild, false]])
     }),
   )
 })

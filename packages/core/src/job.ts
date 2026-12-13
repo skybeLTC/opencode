@@ -389,7 +389,6 @@ export const make = Effect.gen(function* () {
   })
 
   // Keep the cutoff as long as a tool or its finalizer can still carry the old period.
-  const stoppedPeriods = new WeakSet<ExecutionPeriod>()
   const start: Interface["start"] = Effect.fnUntraced(function* (input) {
     const launchingPeriod = yield* CurrentExecutionPeriod
     return yield* Effect.uninterruptibleMask((restore) =>
@@ -400,7 +399,7 @@ export const make = Effect.gen(function* () {
         const result = yield* SynchronizedRef.modifyEffect(
           state.jobs,
           Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [StartResult | undefined, Map<string, Active>]> {
-            if (launchingPeriod && stoppedPeriods.has(launchingPeriod)) return [undefined, jobs]
+            if (launchingPeriod?.launchCloseRequested) return [undefined, jobs]
             const existing = jobs.get(input.id)
             // A settling generation is already reporting; new work starts a fresh generation.
             if (existing?.info.status === "running" && !existing.settling) {
@@ -681,10 +680,12 @@ export const make = Effect.gen(function* () {
         if (selected.size === 0) return
         const live = yield* SynchronizedRef.modifyEffect(state.jobs, (jobs) => Effect.sync(() => {
           // An old-period start either registers before this snapshot or is interrupted before reuse or insertion.
-          for (const period of selected) stoppedPeriods.add(period)
+           for (const period of selected) period.requestLaunchClose()
           return [[...jobs.values()].filter((job) => job.launchingPeriod !== undefined && selected.has(job.launchingPeriod)), jobs] as const
-        }))
-        yield* cancelObserved({ live, notices: [] })
+         }))
+         // The SQL outcome cannot require the Job registry held by this stopper.
+         yield* Effect.forEach(selected, (period) => period.awaitLaunchCutoff(), { discard: true })
+         yield* cancelObserved({ live, notices: [] })
       }),
     }
   })
