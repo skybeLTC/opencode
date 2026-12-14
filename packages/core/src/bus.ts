@@ -105,6 +105,8 @@ export interface PublishOptions<E = never> {
   readonly metadata?: Record<string, unknown>
   readonly location?: Location.Ref
   readonly global?: boolean
+  /** Local precondition inside the write transaction, before the first projector; never replayed. */
+  readonly beforeProject?: () => Effect.Effect<void, E>
   /**
    * Local operational projection committed atomically with a new durable event. Not replayed or serialized.
    * A failure rolls back the transaction, publishes nothing and surfaces from `publish`.
@@ -130,12 +132,12 @@ export type PublishResult<I extends readonly AnyPublishInput[]> = {
 }
 
 export type PublishError<I extends readonly AnyPublishInput[]> = I[number][2] extends infer O
-  ? O extends { readonly commit?: infer C }
-    ? C extends (seq: number) => Effect.Effect<void, infer E>
-      ? E
-      : never
+  ? O extends PublishOptions<unknown>
+    ? HookError<O["commit"] | O["beforeProject"]>
     : never
   : never
+
+type HookError<C> = C extends (seq: number) => Effect.Effect<void, infer E> ? E : never
 
 /** Marker/event union emitted by `log`. */
 export type LogItem = Event.Payload | EventLog.Synced
@@ -432,6 +434,7 @@ export function configured(options?: Options) {
                           durable: { aggregateID, seq, version: durable.version },
                         } as Event.Payload
                         const route = yield* prepareRoutes([committed])
+                        if (options?.beforeProject) yield* options.beforeProject()
                         for (const projector of list) {
                           yield* projector(committed)
                         }
@@ -488,7 +491,7 @@ export function configured(options?: Options) {
           options?: SinglePublishOptions<E>,
         ) {
           return Effect.gen(function* () {
-            if (!definition.durable && (options?.commit || options?.commitDecision))
+            if (!definition.durable && (options?.commit || options?.beforeProject || options?.commitDecision))
               return yield* Effect.die(
                 new InvalidDurableEventError({
                   type: event.type,
@@ -587,8 +590,9 @@ export function configured(options?: Options) {
                 return {
                   definition,
                   aggregateID,
-                  // The tuple's own commit types are what PublishError<I> reads; the loop erases them to unknown.
+                  // PublishError<I> preserves the tuple's hook errors; this loop erases them to unknown.
                   commit: options?.commit as PublishOptions<PublishError<I>>["commit"],
+                  beforeProject: options?.beforeProject as PublishOptions<PublishError<I>>["beforeProject"],
                   event: yield* makePayload(definition, data, options),
                 }
               }),
@@ -622,6 +626,7 @@ export function configured(options?: Options) {
                             durable: envelope(aggregateID, firstSeq + index, item.definition.durable.version),
                           }))
                           const route = yield* prepareRoutes(queued)
+                          for (const item of payloads) if (item.beforeProject) yield* item.beforeProject()
                           const rows = new Array<typeof EventTable.$inferInsert>()
                           const ids = new Set<Event.ID>()
                           for (const [index, item] of payloads.entries()) {

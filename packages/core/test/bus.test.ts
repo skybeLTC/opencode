@@ -261,6 +261,40 @@ describe("Bus", () => {
     }),
   )
 
+  it.effect("settles a decision only for a publication that passes its precondition", () =>
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const id = Event.ID.create()
+      const order = new Array<string>()
+      let sequencedAtNotify = -2
+      const commitDecision = () => {
+        order.push("decide")
+        // The coordinator's release is idempotent across afterCommit and ensuring.
+        return () => { if (!order.includes("settle")) order.push("settle") }
+      }
+      yield* bus.project(SyncMessage, () => Effect.sync(() => { order.push("project") }))
+      yield* bus.listen(() => Effect.gen(function* () {
+        sequencedAtNotify = yield* Bus.latestSequence(db, id)
+        order.push("notify")
+      }))
+      expect(yield* bus.publish(SyncMessage, { id, text: "blocked" }, {
+        beforeProject: () => Effect.fail("stale"),
+        commitDecision,
+      }).pipe(Effect.flip)).toBe("stale")
+      expect(order).toEqual([])
+      expect(yield* Bus.latestSequence(db, id)).toBe(-1)
+      expect(yield* db.select().from(EventTable).where(eq(EventTable.aggregate_id, id)).all()).toEqual([])
+      yield* bus.publish(SyncMessage, { id, text: "accepted" }, {
+        beforeProject: () => Effect.sync(() => { order.push("check") }),
+        commit: () => Effect.sync(() => { order.push("commit") }),
+        commitDecision,
+      })
+      expect(order).toEqual(["check", "project", "commit", "decide", "settle", "notify"])
+      expect(sequencedAtNotify).toBe(0)
+    }),
+  )
+
   it.effect("rolls back the durable event and projector when the local commit fails", () =>
     Effect.gen(function* () {
       const bus = yield* Bus.Service
@@ -554,6 +588,23 @@ describe("Bus", () => {
           (row) => row.seq,
         ),
       ).toEqual([0, 1])
+    }),
+  )
+
+  it.effect("rejects the entire batch before projecting when its last precondition fails", () =>
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const aggregateID = Event.ID.create()
+      let projected = 0
+      yield* bus.project(SyncMessage, () => Effect.sync(() => { projected++ }))
+      const result = yield* bus.publishAll([
+        [SyncMessage, { id: aggregateID, text: "first" }],
+        [SyncMessage, { id: aggregateID, text: "last" }, { beforeProject: () => Effect.fail("fixture precondition") }],
+      ]).pipe(Effect.flip)
+      expect(result).toBe("fixture precondition")
+      expect(projected).toBe(0)
+      expect(yield* Bus.latestSequence(db, aggregateID)).toBe(-1)
     }),
   )
 
