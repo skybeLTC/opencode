@@ -9,6 +9,7 @@ export const CredentialTable = sqliteTable("credential", {
   value: text({ mode: "json" }).$type<Credential.Value>().notNull(),
   connector_id: text(),
   method_id: text(),
+  owner_id: text(),
   active: integer({ mode: "boolean" }),
   ...Timestamps,
 })

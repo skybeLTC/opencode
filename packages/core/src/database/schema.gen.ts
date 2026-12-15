@@ -71,6 +71,7 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
           \`value\` text NOT NULL,
           \`connector_id\` text,
           \`method_id\` text,
+          \`owner_id\` text,
           \`active\` integer,
           \`time_created\` integer NOT NULL,
           \`time_updated\` integer NOT NULL
@@ -216,6 +217,23 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`session_credential_required\` (
+          \`session_id\` text NOT NULL,
+          \`provider_id\` text NOT NULL,
+          CONSTRAINT \`session_credential_required_pk\` PRIMARY KEY(\`session_id\`, \`provider_id\`),
+          CONSTRAINT \`fk_session_credential_required_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_credential\` (
+          \`session_id\` text NOT NULL,
+          \`provider_id\` text NOT NULL,
+          \`credential_id\` text NOT NULL,
+          CONSTRAINT \`session_credential_pk\` PRIMARY KEY(\`session_id\`, \`provider_id\`),
+          CONSTRAINT \`fk_session_credential_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`session_inbox\` (
           \`id\` text PRIMARY KEY,
           \`session_id\` text NOT NULL,
@@ -253,6 +271,15 @@ const schema: Omit<DatabaseMigration.Migration, "id"> = {
           CONSTRAINT \`session_part_pk\` PRIMARY KEY(\`message_id\`, \`ordinal\`),
           CONSTRAINT \`fk_session_part_message_id_session_message_id_fk\` FOREIGN KEY (\`message_id\`) REFERENCES \`session_message\`(\`id\`) ON DELETE CASCADE,
           CONSTRAINT \`fk_session_part_session_id_session_v2_id_fk\` FOREIGN KEY (\`session_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`session_router_pin\` (
+          \`child_id\` text PRIMARY KEY,
+          \`parent_id\` text NOT NULL,
+          \`agent\` text NOT NULL,
+          \`model\` text NOT NULL,
+          CONSTRAINT \`fk_session_router_pin_child_id_session_v2_id_fk\` FOREIGN KEY (\`child_id\`) REFERENCES \`session_v2\`(\`id\`) ON DELETE CASCADE
         );
       `)
       yield* tx.run(`

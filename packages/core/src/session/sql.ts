@@ -5,6 +5,9 @@ import { ProjectTable } from "../project/sql.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionInbox } from "./inbox.js"
 import type { Agent } from "@opencode/schema/agent"
+import type { Credential } from "@opencode/schema/credential"
+import type { Model } from "@opencode/schema/model"
+import type { Provider } from "@opencode/schema/provider"
 import type { FileDiff } from "@opencode/schema/file-diff"
 import type { Permission } from "@opencode/schema/permission"
 import type { Project } from "@opencode/schema/project"
@@ -82,6 +85,25 @@ export const SessionTable = sqliteTable(
       .where(sql`${table.time_suspended} is not null`),
   ],
 )
+
+export const SessionRouterPinTable = sqliteTable("session_router_pin", {
+  child_id: text().$type<SessionSchema.ID>().primaryKey().notNull().references(() => SessionTable.id, { onDelete: "cascade" }),
+  parent_id: text().$type<SessionSchema.ID>().notNull(),
+  agent: text().$type<Agent.ID>().notNull(),
+  model: text({ mode: "json" }).$type<Model.Ref>().notNull(),
+})
+
+export const SessionCredentialTable = sqliteTable("session_credential", {
+  session_id: text().$type<SessionSchema.ID>().notNull().references(() => SessionTable.id, { onDelete: "cascade" }),
+  provider_id: text().$type<Provider.ID>().notNull(),
+  // No credential FK: revocation must leave a selection that fails closed, not restore automatic selection.
+  credential_id: text().$type<Credential.ID>().notNull(),
+}, (table) => [primaryKey({ columns: [table.session_id, table.provider_id] })])
+
+export const SessionCredentialRequiredTable = sqliteTable("session_credential_required", {
+  session_id: text().$type<SessionSchema.ID>().notNull().references(() => SessionTable.id, { onDelete: "cascade" }),
+  provider_id: text().$type<Provider.ID>().notNull(),
+}, (table) => [primaryKey({ columns: [table.session_id, table.provider_id] })])
 
 export const SessionMessageTable = sqliteTable(
   "session_message",
