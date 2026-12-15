@@ -26,6 +26,7 @@ import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
 import { SessionRevert } from "./revert.js"
+import { SessionRouterPin } from "./router-pin.js"
 import { SessionShell } from "./shell.js"
 import { SessionSkill } from "./skill.js"
 import { SessionSchema } from "./schema.js"
@@ -104,6 +105,8 @@ export const make = Effect.fn("Session.make")(function* () {
   ) {
     const session = yield* get(sessionID)
     // Without a stored agent the Session runs as its Location's default, which its last step records.
+    const pin = yield* SessionRouterPin.get(database.db, sessionID)
+    if (pin && pin.agent !== input.agent) return yield* new SessionRouterPin.Conflict({ sessionID })
     const current =
       session.agent ?? (yield* store.lastAssistantAfter({ sessionID }).pipe(Effect.orElseSucceed(() => undefined)))?.agent
     if (current === input.agent) return
@@ -114,6 +117,9 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { model: Model.Ref },
   ) {
     const session = yield* get(sessionID)
+    const pin = yield* SessionRouterPin.get(database.db, sessionID)
+    if (pin && !SessionRouterPin.sameModel(pin.model, input.model))
+      return yield* new SessionRouterPin.Conflict({ sessionID })
     if (
       session.model?.providerID === input.model.providerID &&
       session.model.id === input.model.id &&

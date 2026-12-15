@@ -11,6 +11,7 @@ import { Bus } from "../bus.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Model } from "@opencode/schema/model"
 import { SessionCwdStore } from "./cwd-store.js"
+import { SessionRouterPin } from "./router-pin.js"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
@@ -980,12 +981,18 @@ const layer = Layer.effectDiscard(
     )
     yield* bus.project(SessionEvent.AgentSelected, (event) =>
       Effect.gen(function* () {
+        const pin = yield* SessionRouterPin.get(db, event.data.sessionID)
+        if (pin && pin.agent !== event.data.agent)
+          return yield* Effect.die(new SessionRouterPin.Conflict({ sessionID: event.data.sessionID }))
         yield* run(db, event)
         yield* setSession(db, event.data.sessionID, { agent: event.data.agent, time_updated: event.created })
       }),
     )
     yield* bus.project(SessionEvent.ModelSelected, (event) =>
       Effect.gen(function* () {
+        const pin = yield* SessionRouterPin.get(db, event.data.sessionID)
+        if (pin && !SessionRouterPin.sameModel(pin.model, event.data.model))
+          return yield* Effect.die(new SessionRouterPin.Conflict({ sessionID: event.data.sessionID }))
         yield* run(db, event)
         yield* setSession(db, event.data.sessionID, { model: event.data.model, time_updated: event.created })
       }),

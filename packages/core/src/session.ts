@@ -4,8 +4,9 @@ export * from "./session/schema.js"
 import { DateTime, Effect, Layer, Context, Option, Stream } from "effect"
 import { LLMClient } from "@opencode/ai/effect"
 import { ListAnchor, ListCursor, ListFilter } from "@opencode/schema/session"
-import { and, desc, eq } from "drizzle-orm"
+import { and, desc, eq, or } from "drizzle-orm"
 import { Project } from "./project.js"
+import { WorktreeTable } from "./worktree/sql.js"
 import { Model } from "@opencode/schema/model"
 import { Location } from "./location.js"
 import type { FileSystem } from "./filesystem.js"
@@ -17,6 +18,8 @@ import { Plugin } from "./plugin/service.js"
 import { PluginHooks } from "./plugin/hooks.js"
 import { Database } from "./database/database.js"
 import { SessionProjector } from "./session/projector.js"
+import { SessionRouterPin } from "./session/router-pin.js"
+import { SessionRouterPinTable } from "./session/sql.js"
 import { SessionMessageTable } from "./session/sql.js"
 import { SessionBlob } from "./session/blob.js"
 import { SessionSchema } from "./session/schema.js"
@@ -26,6 +29,7 @@ import type { Permission } from "@opencode/schema/permission"
 import { App } from "./app.js"
 import { Slug } from "./util/slug.js"
 import path from "path"
+import { isDeepStrictEqual } from "node:util"
 import { SessionRunner } from "./session/runner/index.js"
 import { SessionStore } from "./session/store.js"
 import { SessionExecution } from "./session/execution.js"
@@ -101,6 +105,18 @@ type CreateBaseInput = {
 }
 type CreateInput = CreateBaseInput &
   ({ location: Location.Ref; parentID?: never } | { parentID: SessionSchema.ID; location?: never })
+type ManagedChildInput = { id: SessionSchema.ID; parentID: SessionSchema.ID; title: string; agent: Agent.ID; model: Model.Ref }
+type ManagedChildAdmission<E> = {
+  readonly parent: SessionSchema.Info
+  readonly publish: <A>(commit: Effect.Effect<A, ManagedChildError>) => Effect.Effect<A, ManagedChildError | E>
+}
+type ManagedChildError = NotFoundError | SessionRouterPin.Conflict
+
+function sameManagedParent(expected: SessionSchema.Info, current: SessionSchema.Info) {
+  return expected.id === current.id && expected.parentID === current.parentID &&
+    isDeepStrictEqual(expected.location, current.location) && isDeepStrictEqual(expected.time.archived, current.time.archived) &&
+    isDeepStrictEqual(expected.metadata, current.metadata) && isDeepStrictEqual(expected.permissions, current.permissions)
+}
 
 type CompactInput = Parameters<Session.Handle["compact"]>[0] & { sessionID: SessionSchema.ID }
 
@@ -139,6 +155,9 @@ export interface Interface {
     InvalidListCursorError
   >
   readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError>
+  /** Internal direct Router Tool path; not exposed by the plugin host or public Session API. */
+  readonly createManagedChild: <E = never>(input: ManagedChildInput, admission?: ManagedChildAdmission<E>) => Effect.Effect<SessionSchema.Info, ManagedChildError | E>
+  readonly routerPin: (id: SessionSchema.ID) => ReturnType<typeof SessionRouterPin.get>
   readonly fork: (
     input: ForkInput,
   ) => Effect.Effect<SessionSchema.Info, NotFoundError | MessageNotFoundError | ForkEmptyError>
@@ -201,8 +220,8 @@ export interface Interface {
     after?: number
     follow?: boolean
   }) => Stream.Stream<SessionEvent.DurableEvent | EventLog.Synced, NotFoundError>
-  readonly switchAgent: (input: { sessionID: SessionSchema.ID; agent: Agent.ID }) => Effect.Effect<void, NotFoundError>
-  readonly switchModel: (input: { sessionID: SessionSchema.ID; model: Model.Ref }) => Effect.Effect<void, NotFoundError>
+  readonly switchAgent: (input: { sessionID: SessionSchema.ID; agent: Agent.ID }) => Effect.Effect<void, NotFoundError | SessionRouterPin.Conflict>
+  readonly switchModel: (input: { sessionID: SessionSchema.ID; model: Model.Ref }) => Effect.Effect<void, NotFoundError | SessionRouterPin.Conflict>
   readonly rename: (input: { sessionID: SessionSchema.ID; title: string }) => Effect.Effect<void, NotFoundError>
   readonly archive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly unarchive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
@@ -301,38 +320,68 @@ const layer = Layer.effect(
     const mediaBlob = (session: SessionSchema.Info) => SessionBlob.enabledFor(instances, session)
     const isDurableSessionEvent = (item: Bus.LogItem): item is SessionEvent.DurableEvent =>
       Object.hasOwn(SessionEvent.Durable.cases, item.type)
+    const checkoutMemberships = (directory: Location.Ref["directory"], canonical: Location.Ref["directory"]) =>
+      db.select({ projectID: WorktreeTable.project_id, directory: WorktreeTable.directory }).from(WorktreeTable)
+        .where(or(eq(WorktreeTable.directory, directory), eq(WorktreeTable.directory, canonical)))
+        .orderBy(WorktreeTable.directory, WorktreeTable.project_id).all().pipe(Effect.orDie)
 
-    const result = Service.of({
-      create: Effect.fn("Session.create")(function* (input) {
+    const create = Effect.fn("Session.create")(function* <E>(input: CreateInput, managed?: ManagedChildInput, admission?: ManagedChildAdmission<E>) {
         const sessionID = input.id ?? SessionSchema.ID.create()
         const recorded = yield* store.get(sessionID)
+        if (recorded && managed) return yield* new SessionRouterPin.Conflict({ sessionID })
         if (recorded) return recorded
         const parent = input.parentID ? yield* store.get(input.parentID) : undefined
         if (input.parentID && parent === undefined) return yield* new NotFoundError({ sessionID: input.parentID })
+        const conflict = () => new SessionRouterPin.Conflict({ sessionID })
+        if (admission && (!parent || !sameManagedParent(admission.parent, parent))) return yield* conflict()
         const location = parent?.location ?? (input.location && LocationServiceMap.canonical(input.location))
         if (location === undefined)
           return yield* Effect.die(new Error("Session.create requires either location or an existing parentID"))
         const project = yield* projects.resolve(location.directory)
-        const projected = yield* bus
-          .publish(
-            SessionEvent.Created,
+        const memberships = managed ? yield* checkoutMemberships(project.directory, project.canonical) : undefined
+        if (managed) {
+          // The published Project may have been superseded while resolving or notifying. Re-resolve
+          // without publishing; the SQL guard below checks the checkout observations across admission.
+          const current = yield* projects.resolve(location.directory, { persist: false })
+          if (current.id !== project.id || current.directory !== project.directory || current.canonical !== project.canonical)
+            return yield* conflict()
+        }
+        // Project resolution may itself publish durably and update the parent's project/subpath.
+        const preparedParent = managed ? yield* store.get(managed.parentID) : undefined
+        if (managed && (!parent || !preparedParent || !sameManagedParent(parent, preparedParent))) return yield* conflict()
+        const draft = {
+          sessionID,
+          slug: Slug.create(),
+          version: app.version,
+          projectID: project.id,
+          parentID: input.parentID,
+          location,
+          subpath: RelativePath.make(path.relative(project.directory, location.directory).replaceAll("\\", "/")),
+          title: input.title,
+          agent: input.agent,
+          // Children inherit metadata and permissions the way they inherit
+          // location, so host policies that read them treat the family uniformly.
+          metadata: input.metadata ?? parent?.metadata,
+          permissions: input.permissions ?? parent?.permissions,
+          model: input.model,
+        }
+        const publish = bus
+          .publish(SessionEvent.Created, draft,
             {
-              sessionID,
-              slug: Slug.create(),
-              version: app.version,
-              projectID: project.id,
-              parentID: input.parentID,
               location,
-              subpath: RelativePath.make(path.relative(project.directory, location.directory).replaceAll("\\", "/")),
-              title: input.title,
-              agent: input.agent,
-              // Children inherit metadata and permissions the way they inherit
-              // location, so host policies that read them treat the family uniformly.
-              metadata: input.metadata ?? parent?.metadata,
-              permissions: input.permissions ?? parent?.permissions,
-              model: input.model,
+               ...(managed && preparedParent && { beforeProject: () => Effect.gen(function* () {
+                   const current = yield* store.get(managed.parentID)
+                   if (!current || !sameManagedParent(preparedParent, current) ||
+                     current.projectID !== preparedParent.projectID || current.subpath !== preparedParent.subpath) return yield* conflict()
+                   if (!isDeepStrictEqual(memberships, yield* checkoutMemberships(project.directory, project.canonical)))
+                     return yield* conflict()
+                 }),
+                 // The foreign key requires the child row, so pin insertion follows Created in the same transaction.
+                 commit: () => db.insert(SessionRouterPinTable).values({
+                   child_id: sessionID, parent_id: managed.parentID, agent: managed.agent, model: managed.model,
+                 }).run().pipe(Effect.orDie, Effect.asVoid),
+               }),
             },
-            { location },
           )
           .pipe(
             Effect.as({ type: "created" } as const),
@@ -340,6 +389,7 @@ const layer = Layer.effect(
               if (!(defect instanceof SessionProjector.SessionAlreadyProjected)) {
                 return Effect.die(defect)
               }
+              if (managed) return Effect.fail(new SessionRouterPin.Conflict({ sessionID }))
               // Concurrent creation lost the projection race. The existing Session identity wins.
               return store
                 .get(sessionID)
@@ -349,15 +399,26 @@ const layer = Layer.effect(
                   ),
                 )
             }),
-          )
-        if (projected.type === "existing") return projected.session
-        const inherited =
-          input.cwd === undefined && input.parentID ? yield* SessionCwd.read(db, input.parentID) : undefined
-        const cwd = input.cwd ?? inherited
-        if (cwd) yield* SessionCwd.write(db, sessionID, cwd)
-        // TODO: Restore recorded sessions onto replacement synchronized workspaces in a future API slice.
-        return yield* result.get(sessionID).pipe(Effect.orDie)
-      }),
+           )
+         const projected = yield* (admission ? admission.publish(publish) : publish)
+         if (projected.type === "existing") return projected.session
+         // Working directory inheritance and readback are not part of Router admission.
+         const inherited = input.cwd === undefined && input.parentID ? yield* SessionCwd.read(db, input.parentID) : undefined
+         const cwd = input.cwd ?? inherited
+         if (cwd) yield* SessionCwd.write(db, sessionID, cwd)
+         // TODO: Restore recorded sessions onto replacement synchronized workspaces in a future API slice.
+         return yield* result.get(sessionID).pipe(Effect.orDie)
+      })
+    const result = Service.of({
+      create: (input) => create<never>(input).pipe(Effect.catchTag("Session.RouterPinConflict", Effect.die)),
+      createManagedChild: (input, admission) => {
+        // Admission can yield between preparing Created and inserting the pin. Capture
+        // one identity for both instead of reading mutable fields from the caller twice.
+        const { id, parentID, title, agent, model } = input
+        const child = { id, parentID, title, agent, model: { ...model } }
+        return create(child, child, admission)
+      },
+      routerPin: (id) => SessionRouterPin.get(db, id),
       fork: Effect.fn("Session.fork")(function* (input) {
         const parent = yield* result.get(input.sessionID)
         const boundary = yield* db

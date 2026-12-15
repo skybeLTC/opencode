@@ -10,6 +10,8 @@ import { Agent } from "../../agent.js"
 import { ModelResolver } from "../../model-resolver.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { SessionSchema } from "../schema.js"
+import { Database } from "../../database/database.js"
+import { SessionRouterPin } from "../router-pin.js"
 
 export class ModelNotSelectedError extends Schema.TaggedError<ModelNotSelectedError>()(
   "SessionRunnerModel.ModelNotSelectedError",
@@ -84,6 +86,7 @@ const layer = Layer.effect(
     const resolver = yield* ModelResolver.Service
     const agents = yield* Agent.Service
     const hooks = yield* PluginHooks.Service
+    const { db } = yield* Database.Service
     // Location plugins populate and filter the catalog asynchronously during layer startup.
     const select = Effect.fn("SessionRunnerModel.select")(function* (
       session: SessionSchema.Info,
@@ -120,6 +123,11 @@ const layer = Layer.effect(
           kind: request.kind,
           model: ref,
         })).model
+        const pin = yield* SessionRouterPin.get(db, session.id)
+        if (pin && request.kind === "primary" && (
+          request.agent !== pin.agent || !SessionRouterPin.sameModel(ref, pin.model) ||
+          !SessionRouterPin.sameModel(model, pin.model)
+        )) return yield* new ModelUnavailableError({ providerID: pin.model.providerID, modelID: pin.model.id })
         if (model.providerID === ref.providerID && model.id === ref.id && model.variant === ref.variant)
           return yield* resolver.resolveModel(selected.info, selected.variant)
         // Same provider only: the model may be hidden from the picker, and its credentials and hooks stay the selection's.
@@ -134,5 +142,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [ModelResolver.node, Agent.node, PluginHooks.node],
+  deps: [ModelResolver.node, Agent.node, PluginHooks.node, Database.node],
 })
