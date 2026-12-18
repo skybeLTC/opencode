@@ -1,7 +1,7 @@
 export * as Credential from "./credential.js"
 
 import { asc, desc, eq, type SQL } from "drizzle-orm"
-import { Cause, Clock, Context, Duration, Effect, Fiber, Layer, Schema } from "effect"
+import { Cause, Clock, Context, Duration, Effect, Equal, Fiber, Layer, Schema } from "effect"
 import { Credential } from "@opencode/schema/credential"
 import { CredentialLegacy } from "@opencode/schema/credential-legacy"
 import { Integration } from "@opencode/schema/integration"
@@ -40,6 +40,17 @@ export class Info extends Schema.Class<Info>("Credential.Info")({
   value: Value,
 }) {}
 
+type RefreshBinding = Pick<Info, "integrationID"> & Pick<OAuth, "methodID">
+
+function boundGrant(credential: Info | undefined, binding: RefreshBinding) {
+  if (
+    credential?.integrationID === binding.integrationID &&
+    credential.value.type === "oauth" &&
+    credential.value.methodID === binding.methodID
+  )
+    return credential.value
+}
+
 export interface Interface {
   /** Returns every stored credential. */
   readonly all: () => Effect.Effect<Info[]>
@@ -49,14 +60,14 @@ export interface Interface {
   readonly get: (id: ID) => Effect.Effect<Info | undefined>
   /**
    * Refreshes a stored OAuth credential and saves the result. Every process and Location sharing the database
-   * refreshes a credential one at a time, and concurrent callers share the running refresh, including its
-   * failure. The row is read again under the lock: if `stale` is false, another caller already refreshed it and
-   * that row is returned. If the row changes while `refresh` runs, the stored row wins. Resolves undefined when
-   * the credential is gone.
+   * refreshes a credential one at a time. Callers for the same integration and method share the running refresh,
+   * including its failure. If `stale` is false or the grant changed during refresh, the stored grant wins.
+   * Resolves undefined if the row is missing or no longer belongs to the selected integration and OAuth method.
    */
   readonly refresh: (
     id: ID,
     input: {
+      readonly binding: RefreshBinding
       readonly stale: (current: OAuth, now: number) => boolean
       readonly refresh: (current: OAuth) => Effect.Effect<OAuth, unknown>
     },
@@ -89,7 +100,7 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     const flock = yield* EffectFlock.Service
     const scope = yield* Effect.scope
-    const pending = new Map<ID, Fiber.Fiber<OAuth | undefined, unknown>>()
+    const pending = new Map<ID, { binding: RefreshBinding; fiber: Fiber.Fiber<OAuth | undefined, unknown> }>()
     // Rows written before v2.1 may carry the old key credential shape.
     const decode = Schema.decodeUnknownSync(CredentialLegacy.Value)
     const stored = (row: typeof CredentialTable.$inferSelect) => {
@@ -139,11 +150,26 @@ const layer = Layer.effect(
           Effect.orDie,
         )
 
-    const lock = (id: ID, operation: Effect.Effect<OAuth | undefined, unknown>) =>
+    const lock = (
+      id: ID,
+      binding: RefreshBinding,
+      operation: Effect.Effect<OAuth | undefined, unknown>,
+    ): Effect.Effect<OAuth | undefined, unknown> =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const current = pending.get(id)
-          if (current) return yield* restore(Fiber.join(current))
+          if (current) {
+            if (current.binding.integrationID === binding.integrationID && current.binding.methodID === binding.methodID)
+              return yield* restore(Fiber.join(current.fiber))
+            // A replacement grant can use this ID, but must not inherit the old refresh's result or failure.
+            return yield* restore(
+              Effect.gen(function* () {
+                if (!boundGrant(yield* service.get(id), binding)) return undefined
+                yield* Fiber.await(current.fiber)
+                return yield* lock(id, binding, operation)
+              }),
+            )
+          }
           // The global scope owns the operation, not the first Session or Location waiting for it.
           // The file lock extends this to other processes sharing the database.
           const fiber = yield* operation.pipe(
@@ -151,7 +177,7 @@ const layer = Layer.effect(
             Effect.ensuring(Effect.sync(() => pending.delete(id))),
             Effect.forkIn(scope),
           )
-          pending.set(id, fiber)
+          pending.set(id, { binding, fiber })
           return yield* restore(Fiber.join(fiber))
         }),
       )
@@ -160,25 +186,47 @@ const layer = Layer.effect(
       refresh: Effect.fn("Credential.refresh")((id, input) =>
         lock(
           id,
+          input.binding,
           Effect.gen(function* () {
-            const current = yield* service.get(id)
-            if (current?.value.type !== "oauth") return undefined
-            if (!input.stale(current.value, yield* Clock.currentTimeMillis)) {
+            const current = boundGrant(yield* service.get(id), input.binding)
+            if (!current) return undefined
+            if (!input.stale(current, yield* Clock.currentTimeMillis)) {
               yield* Effect.logInfo("credential refresh skipped", { credentialID: id, reason: "already_refreshed" })
-              return current.value
+              return current
             }
-            const value = yield* input.refresh(current.value).pipe(Effect.timeout("30 seconds"))
-            const latest = yield* service.get(id)
-            if (latest?.value.type !== "oauth") return undefined
-            if (latest.value.access !== current.value.access || latest.value.refresh !== current.value.refresh) {
+            const value = yield* input.refresh(current).pipe(Effect.timeout("30 seconds"))
+            if (value.methodID !== input.binding.methodID)
+              return yield* Effect.fail(new Error("Credential refresh returned a different OAuth method"))
+            // The issuer call ran outside SQL. Compare the full grant and write under one short transaction.
+            const result = yield* db
+              .transaction((tx) =>
+                Effect.gen(function* () {
+                  const row = yield* tx.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get()
+                  const latest = boundGrant(row ? stored(row) : undefined, input.binding)
+                  if (!latest || !Equal.equals(current, latest)) return { value: latest, written: false }
+                  yield* tx.update(CredentialTable).set({ value }).where(eq(CredentialTable.id, id)).run()
+                  return { value, written: true }
+                }),
+              )
+              .pipe(
+                logFailure("credential refresh save failed", {
+                  credentialID: id,
+                  integrationID: input.binding.integrationID,
+                }),
+              )
+            if (!result.written) {
               yield* Effect.logWarning("credential refresh discarded", {
                 credentialID: id,
                 reason: "changed_meanwhile",
               })
-              return latest.value
+              return result.value
             }
-            yield* service.update(id, { value })
-            return value
+            yield* bus.publish(
+              Event.Updated,
+              { integrationID: input.binding.integrationID, credentialID: id },
+              { global: true },
+            )
+            return result.value
           }),
         ),
       ),

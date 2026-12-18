@@ -6,12 +6,13 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(LayerNode.compile(Credential.node))
+const binding = { integrationID: Integration.ID.make("test"), methodID: Integration.MethodID.make("oauth") }
 const oauth = (access: string, refresh: string, expires: number) =>
-  Credential.OAuth.make({ type: "oauth", methodID: Integration.MethodID.make("oauth"), access, refresh, expires })
+  Credential.OAuth.make({ type: "oauth", methodID: binding.methodID, access, refresh, expires })
 const create = Effect.gen(function* () {
   const credentials = yield* Credential.Service
   const created = yield* credentials.create({
-    integrationID: Integration.ID.make("test"),
+    integrationID: binding.integrationID,
     value: oauth("old-access", "old-refresh", 1),
   })
   return created.id
@@ -24,7 +25,7 @@ describe("Credential.refresh", () => {
       const credentials = yield* Credential.Service
       const id = yield* create
       const value = oauth("new-access", "new-refresh", Number.MAX_SAFE_INTEGER)
-      expect(yield* credentials.refresh(id, { stale: always, refresh: () => Effect.succeed(value) })).toEqual(value)
+      expect(yield* credentials.refresh(id, { binding, stale: always, refresh: () => Effect.succeed(value) })).toEqual(value)
       expect((yield* credentials.get(id))?.value).toEqual(value)
     }),
   )
@@ -35,6 +36,7 @@ describe("Credential.refresh", () => {
       const id = yield* create
       let calls = 0
       const result = yield* credentials.refresh(id, {
+        binding,
         stale: () => false,
         refresh: () => Effect.sync(() => calls++).pipe(Effect.as(oauth("new-access", "new-refresh", 2))),
       })
@@ -49,6 +51,7 @@ describe("Credential.refresh", () => {
       const id = yield* create
       const replaced = oauth("other-access", "other-refresh", 3)
       const result = yield* credentials.refresh(id, {
+        binding,
         stale: always,
         refresh: () =>
           credentials.update(id, { value: replaced }).pipe(Effect.as(oauth("new-access", "new-refresh", 2))),
@@ -62,10 +65,29 @@ describe("Credential.refresh", () => {
     Effect.gen(function* () {
       const credentials = yield* Credential.Service
       const result = yield* credentials.refresh(Credential.ID.make("cred_missing"), {
+        binding,
         stale: always,
         refresh: () => Effect.die("unreachable"),
       })
       expect(result).toBeUndefined()
+    }),
+  )
+
+  it.effect("refuses a different integration or method before running a refresh handler", () =>
+    Effect.gen(function* () {
+      const credentials = yield* Credential.Service
+      const id = yield* create
+      for (const requested of [
+        { ...binding, integrationID: Integration.ID.make("different-integration") },
+        { ...binding, methodID: Integration.MethodID.make("different-method") },
+      ]) {
+        const result = yield* credentials.refresh(id, {
+          binding: requested,
+          stale: always,
+          refresh: () => Effect.die("refresh called for a different credential binding"),
+        })
+        expect(result).toBeUndefined()
+      }
     }),
   )
 
@@ -78,6 +100,7 @@ describe("Credential.refresh", () => {
       const error = new Error("token endpoint unavailable")
       let calls = 0
       const failing = {
+        binding,
         stale: always,
         refresh: () =>
           Effect.gen(function* () {
@@ -89,6 +112,12 @@ describe("Credential.refresh", () => {
       }
       const first = yield* credentials.refresh(id, failing).pipe(Effect.flip, Effect.forkScoped)
       yield* Deferred.await(entered)
+      expect(
+        yield* credentials.refresh(id, {
+          ...failing,
+          binding: { ...binding, methodID: Integration.MethodID.make("different-method") },
+        }),
+      ).toBeUndefined()
       const second = yield* credentials.refresh(id, failing).pipe(Effect.flip, Effect.forkScoped)
       yield* Effect.yieldNow
       yield* Deferred.succeed(release, undefined)
@@ -96,7 +125,7 @@ describe("Credential.refresh", () => {
       expect(yield* Fiber.join(second)).toBe(error)
       expect(calls).toBe(1)
       const value = oauth("new-access", "new-refresh", 2)
-      expect(yield* credentials.refresh(id, { stale: always, refresh: () => Effect.succeed(value) })).toEqual(value)
+      expect(yield* credentials.refresh(id, { binding, stale: always, refresh: () => Effect.succeed(value) })).toEqual(value)
     }),
   )
 })

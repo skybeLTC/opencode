@@ -337,12 +337,14 @@ export const connectProvider = Effect.fnUntraced(function* (input: {
   // Without onUnauthorized the transport answers a 401 with UnauthorizedError.
   if (found?.value.type !== "oauth") return { token: async () => undefined }
   const id = found.id
+  const binding = { integrationID: found.integrationID, methodID: found.value.methodID }
   const credentials = yield* Credential.Service
   const fetchFn = yield* loggedFetch({ server: input.server })
   const run = Effect.runPromiseWith(yield* Effect.context())
   const read = credentials.get(id).pipe(Effect.map((row) => (row?.value.type === "oauth" ? row.value : undefined)))
   const refresh = (stale: (current: Credential.OAuth, now: number) => boolean, resourceMetadataUrl?: URL) =>
     credentials.refresh(id, {
+      binding,
       stale,
       refresh: (current) =>
         exchange({ target: input.target, fetchFn, current, resourceMetadataUrl }).pipe(
