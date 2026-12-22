@@ -6,14 +6,18 @@ import type { FormFields } from "@opencode/client"
 const consoleForm = [
   { type: "string", key: "server", hidden: true, format: "uri", default: "https://opencode.ai/console" },
 ] satisfies FormFields
+const aliasForm = [
+  { type: "string", key: "providerID", required: true, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+] satisfies FormFields
 
 describe("auth command", () => {
   test("registers authentication commands", async () => {
-    const [auth, list, login, logout] = await Promise.all([
+    const [auth, list, login, logout, rename] = await Promise.all([
       cli(["auth", "--help"]),
       cli(["auth", "list", "--help"]),
       cli(["auth", "login", "--help"]),
       cli(["auth", "logout", "--help"]),
+      cli(["auth", "rename", "--help"]),
     ])
 
     expect(auth.exitCode).toBe(0)
@@ -36,6 +40,8 @@ describe("auth command", () => {
     expect(login.stdout).toContain("--answer")
     expect(logout.exitCode).toBe(0)
     expect(logout.stdout).toContain("opencode auth logout [flags] [<target>] [<credential>]")
+    expect(rename.exitCode).toBe(0)
+    expect(rename.stdout).toContain("opencode auth rename [flags] <from> <to>")
   })
 
   test("lists stored and environment connections", async () => {
@@ -143,6 +149,13 @@ describe("auth command", () => {
 
   test.each([
     { id: "openai", method: "browser", form: undefined, args: [], answer: undefined },
+    ...["chatgpt-browser-alias", "chatgpt-headless-alias"].map((method, index) => ({
+      id: "openai",
+      method,
+      form: aliasForm,
+      args: ["--method", method, "--answer", `providerID=fixture-subscription-${index}`],
+      answer: { providerID: `fixture-subscription-${index}` },
+    })),
     {
       id: "opencode",
       method: "device",
@@ -214,6 +227,43 @@ describe("auth command", () => {
     expect(requests).toContainEqual({ method: "POST", path: endpoint })
     expect(requests).toContainEqual({ method: "GET", path: `${endpoint}/con_oauth` })
     expect(requests).toContainEqual({ method: "DELETE", path: `${endpoint}/con_oauth` })
+  })
+
+  test("renames and logs out a held subscription alias using its observed connection", async () => {
+    const from = "fixture-subscription"
+    const to = "fixture-renamed"
+    const oldHandle = "codex-alias:cred_before"
+    const newHandle = "codex-alias:cred_after"
+    const rename = `/api/experimental/integration/${from}/codex-alias`
+    const remove = `/api/credential/${encodeURIComponent(newHandle)}`
+    const mutations: unknown[] = []
+    using server = authServer(async (request, url) => {
+      if (url.pathname === "/api/integration" && request.method === "GET") {
+        const id = mutations.length === 0 ? from : to
+        return Response.json(located([{
+          id,
+          name: id,
+          methods: [],
+          connections: [{ type: "credential", method: "oauth", id: id === from ? oldHandle : newHandle, label: id }],
+        }]))
+      }
+      if (url.pathname === rename && request.method === "PUT") {
+        mutations.push({ path: url.pathname, body: await request.json() })
+        return new Response(null, { status: 204 })
+      }
+      if (url.pathname === remove && request.method === "DELETE") {
+        mutations.push({ path: url.pathname })
+        return new Response(null, { status: 204 })
+      }
+      return new Response("Not found", { status: 404 })
+    })
+    const endpoint = ["--server", server.url.toString()]
+    const renamed = await cli(["auth", "rename", from, to, ...endpoint])
+    expect({ exitCode: renamed.exitCode, stderr: renamed.stderr }).toEqual({ exitCode: 0, stderr: "" })
+    expect(renamed.stdout).toContain(`Renamed ${from} to ${to}`)
+    const loggedOut = await cli(["auth", "logout", to, to, ...endpoint])
+    expect({ exitCode: loggedOut.exitCode, stderr: loggedOut.stderr }).toEqual({ exitCode: 0, stderr: "" })
+    expect(mutations).toEqual([{ path: rename, body: { connectionID: oldHandle, providerID: to } }, { path: remove }])
   })
 
   test("reports OAuth status polling failures and cancels the attempt", async () => {
@@ -347,6 +397,7 @@ describe("auth command", () => {
 
 function authServer(fetch: (request: Request, url: URL) => Response | Promise<Response>, requests?: string[]) {
   return Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const url = new URL(request.url)

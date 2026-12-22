@@ -148,6 +148,8 @@ import type {
   IntegrationCommandStatusOutput,
   IntegrationCommandCancelInput,
   IntegrationCommandCancelOutput,
+  ExperimentalIntegrationCodexAliasRenameInput,
+  ExperimentalIntegrationCodexAliasRenameOutput,
   ExperimentalIntegrationWellknownAddInput,
   ExperimentalIntegrationWellknownAddOutput,
   McpListInput,
@@ -1323,6 +1325,21 @@ export function make(options: ClientOptions) {
           ).then((value) => value.data),
       },
       integration: {
+        codexAlias: {
+          rename: (input: ExperimentalIntegrationCodexAliasRenameInput, requestOptions?: RequestOptions) =>
+            request<ExperimentalIntegrationCodexAliasRenameOutput>(
+              {
+                method: "PUT",
+                path: `/api/experimental/integration/${encodeURIComponent(input.integrationID)}/codex-alias`,
+                query: { location: input["location"] },
+                body: { connectionID: input["connectionID"], providerID: input["providerID"] },
+                successStatus: 204,
+                declaredStatuses: [400, 401, 404],
+                empty: true,
+              },
+              requestOptions,
+            ),
+        },
         wellknown: {
           add: (input: ExperimentalIntegrationWellknownAddInput, requestOptions?: RequestOptions) =>
             request<ExperimentalIntegrationWellknownAddOutput>(

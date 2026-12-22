@@ -390,10 +390,12 @@ describe("ModelResolver", () => {
       get: () => Effect.succeed(provider),
     })
     const models = Layer.mock(Model.Service, {
+      catalogProvider: () => undefined,
       get: () => Effect.succeed(selected),
     })
     const integrations = Layer.mock(Integration.Service, {
       revision: () => 0,
+      codexResponses: () => Effect.undefined,
       connection: {
         active: (id) => {
           expect(id).toBe(Integration.ID.make("gateway"))
@@ -1647,6 +1649,7 @@ describe("ModelResolver", () => {
         Layer.provide(Layer.mock(Provider.Service, { get: () => Effect.succeed(provider) })),
         Layer.provide(
           Layer.mock(Model.Service, {
+            catalogProvider: () => undefined,
             available: (types) =>
               Effect.succeed(entries.filter((entry) => !types || types.includes(entry.type ?? "chat"))),
           }),
@@ -1654,6 +1657,7 @@ describe("ModelResolver", () => {
         Layer.provide(
           Layer.mock(Integration.Service, {
             revision: () => 0,
+            codexResponses: () => Effect.undefined,
             connection: {
               active: () => Effect.undefined,
               resolve: () => Effect.die("unused"),

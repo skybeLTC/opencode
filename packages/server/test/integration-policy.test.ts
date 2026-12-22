@@ -1,10 +1,15 @@
 import { expect } from "bun:test"
+import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
+import { Credential } from "@opencode/core/credential"
+import { Database } from "@opencode/core/database/database"
+import { Integration } from "@opencode/core/integration"
 import { Context, Effect, Layer } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { createRoutes } from "../src/routes"
-import { pluginsLoaded } from "./fixture/routes"
+import { pluginsLoaded, serveRoutes } from "./fixture/routes"
 
 it.live("integration policy filters /connect and blocks denied integrations and providers", () =>
   Effect.gen(function* () {
@@ -89,5 +94,92 @@ it.live("integration policy filters /connect and blocks denied integrations and 
 
     // The signed-out free tier and the authored provider are both denied.
     expect((yield* request("GET", "/api/provider")).body.data).toEqual([])
+  }),
+)
+
+it.live("lists a denied OpenAI subscription alias only for local logout", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped("opencode-integration-policy-")
+    const aliasID = Integration.ID.make("fixture-denied-subscription")
+    const server = yield* serveRoutes(
+      {
+        database: { path: ":memory:" },
+        models: { fetch: false },
+        fs: { filewatcher: false },
+        fetch: () => Promise.reject(new Error("Unexpected network request")),
+        config: { directory: tmp.path, project: false },
+      },
+      [
+        Config.node.replace(
+          Config.configured({
+            global: false,
+            project: false,
+            content: JSON.stringify({
+              policies: [
+                { action: "integration.connect", resource: aliasID, effect: "deny" },
+                { action: "integration.connect", resource: "anthropic", effect: "deny" },
+              ],
+            }),
+          }),
+        ),
+      ],
+    )
+    const request = (route: string, init?: RequestInit) =>
+      Effect.promise((signal) => {
+        const url = new URL(route, "http://opencode.local")
+        url.searchParams.set("location[directory]", tmp.path)
+        return server.fetch(url, { ...init, signal })
+      })
+
+    yield* server.pluginsLoaded(tmp.path)
+    const value = Credential.OAuth.make({
+      type: "oauth",
+      methodID: Integration.MethodID.make("chatgpt-headless"),
+      access: "fixture-alias-access",
+      refresh: "fixture-alias-refresh",
+      expires: 0,
+    })
+    const alias = yield* Credential.codexAliases.create({ integrationID: aliasID, label: "Fixture only", value }).pipe(
+      Effect.provide(Context.pick(Database.Service, Bus.Service)(server.context)),
+    )
+    const handle = Credential.codexAliases.handle(alias.id)
+
+    const list = yield* request("/api/integration")
+    expect(list.status).toBe(200)
+    const body = yield* Effect.promise(() => list.text())
+    const listed: Integration.Info[] = JSON.parse(body).data
+    expect(listed.find((entry) => entry.id === aliasID)).toEqual({
+      id: aliasID,
+      name: aliasID,
+      methods: [],
+      connections: [{ type: "credential", id: handle, label: aliasID, method: "oauth" }],
+    })
+    expect(body).not.toContain(value.access)
+    expect(body).not.toContain(value.refresh)
+    expect(listed.some((entry) => entry.id === "anthropic")).toBe(false)
+
+    // Use the held alias in the URL, not OpenAI's live authorization entry point.
+    for (const methodID of ["chatgpt-browser-alias", "chatgpt-headless-alias"]) {
+      const denied = yield* request(`/api/integration/${aliasID}/connect/oauth`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ methodID, answer: { providerID: aliasID } }),
+      })
+      expect(denied.status).toBe(400)
+      expect(yield* Effect.promise(() => denied.json())).toMatchObject({
+        _tag: "InvalidRequestError",
+        kind: "integration_policy",
+      })
+    }
+
+    const removed = yield* request(`/api/credential/${encodeURIComponent(handle)}`, { method: "DELETE" })
+    expect(removed.status).toBe(204)
+    expect(
+      yield* Credential.codexAliases.find(aliasID).pipe(Effect.provide(Context.pick(Database.Service)(server.context))),
+    ).toBeUndefined()
+    const after = yield* request("/api/integration")
+    expect(after.status).toBe(200)
+    const remaining: Integration.Info[] = (yield* Effect.promise(() => after.json())).data
+    expect(remaining.some((entry) => entry.id === aliasID)).toBe(false)
   }),
 )

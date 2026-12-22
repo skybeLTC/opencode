@@ -12,7 +12,9 @@ import { Bus } from "./bus.js"
 import { Integration } from "./integration.js"
 import { State } from "./state.js"
 import { IntegrationConnection } from "./integration/connection.js"
-import { Credential } from "@opencode/schema/credential"
+import { CodexAliasNamespace } from "./integration/codex-alias-namespace.js"
+import { Credential } from "./credential.js"
+import { Database } from "./database/database.js"
 import { Location } from "./location.js"
 import { freeze } from "immer"
 import { AISDKNative } from "./aisdk-native.js"
@@ -308,6 +310,10 @@ export type Definition = {
   readonly sourceConnection?: IntegrationConnection.Info
 }
 
+// Only the host's catalog projection can mark an immutable definition as a specific alias login.
+const codexAliasOrigins = new WeakMap<Definition, Credential.ID>()
+export const codexAliasOrigin = (definition: Definition | undefined) => definition && codexAliasOrigins.get(definition)
+
 export interface Editor {
   readonly list: () => readonly Definition[]
   readonly get: (providerID: ID) => Definition | undefined
@@ -332,6 +338,8 @@ export interface Snapshot {
 }
 
 export interface Interface extends State.Transformable<Editor> {
+  /** Internal: supplies normalized OpenAI models before ordinary provider or model transforms. */
+  readonly registerCodexAliasCatalog: (read: () => readonly Model.Info[], providerPackage?: string) => ReturnType<State.Transformable<Editor>["transform"]>
   readonly get: (providerID: ID) => Effect.Effect<Info | undefined>
   readonly all: () => Effect.Effect<readonly Info[]>
   readonly available: () => Effect.Effect<readonly Info[]>
@@ -363,22 +371,30 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     const integrations = yield* Integration.Service
     const location = yield* Location.Service
+    const database = yield* Database.Service
+    const namespace = yield* CodexAliasNamespace.Service
+    const readAliases = Credential.codexAliases.list().pipe(Effect.provideService(Database.Service, database))
+    let reserved: ReadonlySet<string> = new Set()
+    const isReserved = (id: ID, integrationID?: Integration.ID) => reserved.has(id) || reserved.has(integrationID ?? id)
     const state = State.create<
-      Map<
-        ID,
-        {
-          provider: MutableInfo
-          models: ReadonlyMap<Model.ID, Model.Info>
-          sourceConnection?: IntegrationConnection.Info
-        }
-      >,
-      Editor
+      {
+        records: Map<ID, { provider: MutableInfo; models: Definition["models"]; sourceConnection?: IntegrationConnection.Info }>
+        codexModels?: { read: () => readonly Model.Info[]; package: string }
+      },
+      Editor & { setCodexAliasCatalog: (read: () => readonly Model.Info[], providerPackage: string) => void }
     >({
       name: "provider",
-      initial: () => new Map(),
-      editor: (records) => {
+      initial: () => ({ records: new Map() }),
+      editor: (data) => {
+        const { records } = data
         const maps = new WeakSet<ReadonlyMap<Model.ID, Model.Info>>()
         const models = new WeakSet<Model.Info>()
+        const blocked = new Set<ID>()
+        const writableID = (id: ID) => !blocked.has(id) && !isReserved(id)
+        const block = (id: ID) => {
+          records.delete(id)
+          blocked.add(id)
+        }
         const entry = (id: ID) => {
           const current = records.get(id)
           if (current) return current
@@ -396,9 +412,12 @@ const layer = Layer.effect(
           return owned
         }
         return {
+           setCodexAliasCatalog: (read, providerPackage) => { data.codexModels = { read, package: providerPackage } },
           list: () => Array.from(records.values()),
           get: (id) => records.get(id),
           add: (definition) => {
+            if (isReserved(definition.info.id, definition.info.integrationID)) return block(definition.info.id)
+            blocked.delete(definition.info.id)
             records.set(definition.info.id, {
               provider: structuredClone(definition.info) as MutableInfo,
               models: index(definition.info.id, definition.models),
@@ -406,8 +425,10 @@ const layer = Layer.effect(
             })
           },
           update: (id, update) => {
+            if (!writableID(id)) return
             const record = entry(id)
             update(record.provider)
+            if (isReserved(id, record.provider.integrationID)) return block(id)
             record.provider.id = id
             AISDKNative.rewrite(record.provider, {
               builtins: builtinPackages,
@@ -421,9 +442,11 @@ const layer = Layer.effect(
           },
           models: {
             set: (id, values) => {
+              if (!writableID(id)) return
               entry(id).models = index(id, values)
             },
             update: (providerID, modelID, update) => {
+              if (!writableID(providerID)) return
               const record = entry(providerID)
               const target = writable(providerID)
               const current = target.get(modelID)
@@ -455,22 +478,56 @@ const layer = Layer.effect(
           },
         }
       },
-      notify: () => notify,
+      notifyWithReadDependencies: () => notify,
     })
     // Registrations may outlive a borrowed service layer; their later disposal must
     // not query dependencies that have already closed.
     yield* Effect.addFinalizer(() => State.shutdown(state.reload()))
-    let cached: { records: Snapshot["records"]; value: Snapshot } | undefined
-    const snapshot = Effect.fn("Provider.snapshot")(function* () {
-      while (true) {
-        const revision = integrations.revision()
-        const records = state.get()
-        // Connection presence decides availability; resolving OAuth tokens belongs to execution.
-        const connections = yield* integrations.list()
+    // Rebuild from the authoritative owner rows before any editor can read or inherit a claimed name.
+    const updateReservations = (next: ReadonlySet<string>) => {
+      if (next.size === reserved.size && Array.from(next).every((id) => reserved.has(id))) return
+      reserved = next
+      state.invalidate()
+    }
+    const refreshReservations = namespace.project(readAliases, (aliases) => {
+      updateReservations(new Set(aliases.map((alias) => alias.integrationID)))
+    })
+    yield* namespace.track({
+      revision: state.revision,
+      occupied: (name, aliases) => {
+        updateReservations(aliases)
+        const { records } = state.get()
+        return records.has(ID.make(name)) || Array.from(records.values()).some(({ provider }) => provider.integrationID === name)
+      },
+    })
+    let aliasesCached = new Map<ID, { models: readonly Model.Info[]; definition: Definition }>()
+    let cached: { ordinary: Snapshot["records"]; projected: readonly Definition[]; value: Snapshot } | undefined
+    const catalog = Effect.gen(function* () {
+      const revision = integrations.revision()
+      return { revision, directory: yield* integrations.directory({ catalog: true }) }
+    })
+    const project = namespace.project(catalog, ({ revision, directory }): Snapshot | undefined => {
+        // Use the same owner rows to hide ordinary definitions and project connection presence.
+        updateReservations(new Set(directory.aliases.keys()))
+        const { records: ordinary, codexModels } = state.get()
         // Either fold can disable a plugin that also contributed to the other domain.
-        if (revision !== integrations.revision() || records !== state.get()) continue
-        const byID = new Map(connections.map((integration) => [integration.id, integration]))
-        const available = Array.from(records.values()).filter((record) => {
+        if (revision !== integrations.revision()) return
+         const models = codexModels?.read()
+         const projected = codexModels && models?.length ? Array.from(directory.usableAliases, ([integrationID, credentialID]) => {
+          const id = ID.make(integrationID)
+          const previous = aliasesCached.get(id)
+           if (previous?.models === models && previous.definition.provider.package === codexModels.package &&
+             codexAliasOrigin(previous.definition) === credentialID) return previous.definition
+          const definition: Definition = freeze({
+             provider: { id, integrationID, name: id, activation: "auto", package: codexModels.package },
+            models: index(id, models),
+          }, true)
+          codexAliasOrigins.set(definition, credentialID)
+          return definition
+        }) : []
+        aliasesCached = new Map(models ? projected.map((definition) => [definition.provider.id, { models, definition }]) : [])
+        const byID = new Map(directory.entries.map((integration) => [integration.id, integration]))
+        const available = Array.from(ordinary.values()).filter((record) => {
           if (record.provider.activation === "disabled") return false
           const integration = byID.get(record.provider.integrationID ?? Integration.ID.make(record.provider.id))
           // Never combine the previous account's discovered endpoints/models with a new connection.
@@ -484,16 +541,27 @@ const layer = Layer.effect(
           if (integration?.connections.length) return true
           return record.provider.integrationID === undefined && !integration
         })
+        available.push(...projected)
         // A credential change that leaves the same definitions available is not a catalog change.
         if (
-          cached?.records === records &&
+          cached?.ordinary === ordinary &&
+          cached.projected.length === projected.length &&
+          cached.projected.every((record, index) => record === projected[index]) &&
           cached.value.available.length === available.length &&
           cached.value.available.every((record, index) => record === available[index])
         )
           return cached.value
+        const records = projected.length === 0
+          ? ordinary
+          : new Map<ID, Definition>([...ordinary, ...projected.map((definition) => [definition.provider.id, definition] as const)])
         const value = freeze({ records, available, providers: available.map((record) => record.provider) }, true)
-        cached = { records, value }
+        cached = { ordinary, projected, value }
         return value
+    })
+    const snapshot = Effect.fn("Provider.snapshot")(function* () {
+      while (true) {
+        const value = yield* project
+        if (value) return value
       }
     })
     let published: Snapshot | undefined
@@ -509,16 +577,20 @@ const layer = Layer.effect(
         },
       )
     })
-    yield* bus.subscribe([Integration.Event.Updated, Credential.Event.Switched]).pipe(
+    yield* bus.subscribe([Integration.Event.Updated, Credential.Event.Switched, Credential.Event.Updated]).pipe(
       Stream.runForEach(() => notify),
       Effect.forkScoped({ startImmediately: true }),
     )
     return Service.of({
-      transform: state.transform,
-      reload: state.reload,
-      get: Effect.fn("Provider.get")((id) => Effect.sync(() => freeze(state.get().get(id)?.provider, true))),
+       registerCodexAliasCatalog: (read, providerPackage = "@opencode/ai/providers/openai/responses") =>
+         state.transform((editor) => editor.setCodexAliasCatalog(read, providerPackage)),
+      transform: (edit) => refreshReservations.pipe(Effect.andThen(state.transform(edit))),
+      reload: () => refreshReservations.pipe(Effect.andThen(state.reload())),
+      get: Effect.fn("Provider.get")((id) =>
+        snapshot().pipe(Effect.map((value) => value.records.get(id)?.provider)),
+      ),
       all: Effect.fn("Provider.all")(() =>
-        Effect.sync(() => Array.from(state.get().values(), (record) => freeze(record.provider, true))),
+        snapshot().pipe(Effect.map((value) => Array.from(value.records.values(), (record) => record.provider))),
       ),
       available: Effect.fn("Provider.available")(() => snapshot().pipe(Effect.map((value) => value.providers))),
       snapshot,
@@ -526,7 +598,9 @@ const layer = Layer.effect(
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer, deps: [Bus.node, Integration.node, Location.node] })
+export const node = makeLocationNode({
+  service: Service, layer, deps: [Bus.node, Database.node, Integration.node, Location.node, CodexAliasNamespace.node],
+})
 
 const importPackage = Effect.fn("Provider.importPackage")(function* (
   specifier: string,

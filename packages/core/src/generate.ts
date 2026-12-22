@@ -150,7 +150,7 @@ export const layer = Layer.effect(
 
     const runText = Effect.fn("Generate.text")(function* (input: TextInput) {
       const resolved = yield* resolver
-        .resolve(input.model)
+        .resolve(input.model, "stateless-text")
         .pipe(
           Effect.catchTag(
             [
@@ -172,19 +172,17 @@ export const layer = Layer.effect(
       if (!resolved && input.model) return yield* missing(input.model, "chat")
       if (!resolved)
         return yield* new UnavailableError({ message: "No model specified and no supported model is available" })
-      const response = yield* llm
-        .generate(
-          ai.request({
-            model: resolved.model,
-            prompt: input.prompt,
-            // Gateways require session attribution even for a stateless call; no Session is stored.
-            headers: { "x-opencode-session": SessionID.create() },
-          }),
-        )
-        .pipe(
-          ModelRetry.retryOneShot,
-          Effect.mapError((error) => providerError(resolved.ref, error)),
-        )
+      const generate = llm.generate(
+        ai.request({
+          model: resolved.model,
+          prompt: input.prompt,
+          // Gateways require session attribution even for a stateless call; no Session is stored.
+          headers: { "x-opencode-session": SessionID.create() },
+        }),
+      )
+      const response = yield* (resolved.boundResponses ? generate : generate.pipe(ModelRetry.retryOneShot)).pipe(
+        Effect.mapError((error) => providerError(resolved.ref, error, resolved.boundResponses)),
+      )
       return response.text
     })
 
@@ -365,17 +363,17 @@ function resolutionError(ref: Model.Ref, type: string, error: ModelResolver.Erro
   return new InvalidRequestError({ message: error.message, field: "model" })
 }
 
-function providerError(ref: Model.Ref, error: AIError) {
+function providerError(ref: Model.Ref, error: AIError, boundResponses?: true) {
   const reason = error.reason
-  if (reason._tag === "InvalidRequest" && reason.http === undefined)
-    return new InvalidRequestError({ message: reason.message })
-  if (reason._tag === "UnsupportedOperation") return new InvalidRequestError({ message: reason.message })
+  const message = boundResponses ? "Bound Codex Responses request failed" : reason.message
+  if (reason._tag === "InvalidRequest" && reason.http === undefined) return new InvalidRequestError({ message })
+  if (reason._tag === "UnsupportedOperation") return new InvalidRequestError({ message })
   const status = "http" in reason ? reason.http?.status : undefined
   const retryAfterMs = "retryAfterMs" in reason ? reason.retryAfterMs : undefined
   return new ProviderRequestError({
     providerID: ref.providerID,
     reason: failureReason(reason._tag, status),
-    message: reason.message,
+    message,
     ...(status === undefined ? {} : { status }),
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
   })

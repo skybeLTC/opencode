@@ -2,22 +2,27 @@ export * as ModelResolver from "./model-resolver.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import {
+  AIError,
   DecisionModel,
   DecisionModelCompatibility,
   DecisionModelSchema,
   ImageModel,
   ImageModelSchema,
+  InvalidRequestError,
   LanguageModel,
   ProviderConfigurationError,
   type ProviderPackage,
   VideoModel,
   VideoModelSchema,
 } from "@opencode/ai/effect"
-import { Auth, mergeTransport } from "@opencode/ai/route"
+import { Auth, mergeTransport, RequestExecutor } from "@opencode/ai/route"
 import { Context, Effect, Layer, Schema, Struct } from "effect"
+import { isDeepStrictEqual } from "node:util"
 import { AISDK } from "./aisdk.js"
 import { Credential } from "./credential.js"
 import { Integration } from "./integration.js"
+import { CodexResponses } from "./integration/codex-responses.js"
+import { IntegrationConnection } from "./integration/connection.js"
 import { Capabilities, Compatibility, ID, Info, Model, Ref, VariantID } from "./model.js"
 import type { RuntimeInfo } from "./model.js"
 import { Npm } from "@opencode/util/npm"
@@ -135,6 +140,8 @@ export interface Resolved {
   readonly cache?: Provider.Cache
   /** Provider transport policy; omitted means HTTP. */
   readonly transport?: Provider.Transport
+  /** A guarded Codex alias is one stateless attempt and never exposes raw provider diagnostics. */
+  readonly boundResponses?: true
   /** Milliseconds without streamed data before a WebSocket exchange fails; `false` disables the limit. */
   readonly chunkTimeout?: number | false
 }
@@ -148,10 +155,10 @@ export type MediaError =
   | Integration.AuthorizationError
 
 export interface Interface {
-  readonly resolve: (requested?: Ref) => Effect.Effect<Resolved | undefined, Error>
+  readonly resolve: (requested?: Ref, purpose?: CodexResponses.Purpose, routedFrom?: Info) => Effect.Effect<Resolved | undefined, Error>
   /** The model used when nothing is selected: the configured default, or the first available text model. */
   readonly fallback: () => Effect.Effect<Info | undefined>
-  readonly resolveModel: (model: Info, variant?: VariantID) => Effect.Effect<Resolved, Error>
+  readonly resolveModel: (model: Info, variant?: VariantID, purpose?: CodexResponses.Purpose) => Effect.Effect<Resolved, Error>
   /** An enabled image model by ref, or undefined when no image model has that ref. */
   readonly resolveImage: (ref: Ref) => Effect.Effect<ImageModel | undefined, MediaError>
   /** An enabled video model by ref, or undefined when no video model has that ref. */
@@ -506,6 +513,71 @@ export const resolveModel = (
 
 export const hasPackage = (model: Info) => Boolean(model.package)
 
+const loadBoundResponses = Effect.fnUntraced(function* (
+  model: RuntimeInfo,
+  bind: CodexResponses.Binding,
+  dependencies: Dependencies,
+) {
+   const baseURL = model.settings?.baseURL ?? bind.baseURL
+  const unsupported = () =>
+    new ModelConfigurationError({
+      providerID: model.providerID,
+      modelID: model.id,
+      package: model.package ?? "unknown",
+      detail:
+        "Codex aliases require native OpenAI Responses HTTP at the Codex endpoint; alternate auth, body overlays and native compaction are not supported",
+    })
+  if (
+     !bind.acceptsPackage(model.package) ||
+     (baseURL !== bind.baseURL && baseURL !== `${bind.baseURL}/`) ||
+    model.settings?.transport === "websocket" ||
+    model.settings?.compaction?.type === "native" ||
+    model.settings?.contextManagement !== undefined ||
+    model.body !== undefined ||
+    model.settings?.tls !== undefined ||
+    hasConfiguredAuth(model)
+  )
+    return yield* unsupported()
+  const runtime = yield* fromCatalogModel(
+    { ...model, settings: { ...model.settings, baseURL, apiKey: false } },
+    undefined,
+    dependencies,
+  )
+  const { OpenAIResponses } = yield* Effect.promise(() => import("@opencode/ai/protocols/openai-responses"))
+  if (runtime.route.id !== OpenAIResponses.route.id || runtime.route.protocol !== OpenAIResponses.route.protocol)
+    return yield* unsupported()
+  const http = OpenAIResponses.httpTransport
+  const prepare: typeof http.prepare = (input) => {
+    if (
+      input.webSocket ||
+      input.request.fetch ||
+      input.request.http?.tls ||
+      input.request.http?.body !== undefined ||
+      input.body.context_management !== undefined
+    )
+      return Effect.fail(
+        new AIError({
+          reason: new InvalidRequestError({ message: "Codex aliases require bound HTTP without server-side continuation" }),
+        }),
+      )
+    // Lower with the native protocol, then bind the exact encoded bytes before middleware sees them.
+    const { max_output_tokens, ...body } = input.body
+    return http.prepare({ ...input, body: { ...body, store: false, stream: true } }).pipe(
+      Effect.map((prepared) => ({
+        ...prepared,
+         middleware: RequestExecutor.composeMiddleware(prepared.middleware, bind.bind(prepared.request)),
+      })),
+    )
+  }
+  return LanguageModel.update(runtime, {
+    route: runtime.route.with({
+      compact: undefined,
+      auth: Auth.none,
+      transport: { ...http, prepare },
+    }),
+  })
+})
+
 /** Resolves catalog selections into runtime models for the current Location. */
 export const layer = Layer.effect(
   Service,
@@ -519,23 +591,62 @@ export const layer = Layer.effect(
       loadPackage: (specifier) => Provider.loadPackage(specifier, npm),
       loadAISDK: (model) => aisdk.model(model),
     }
-    const prepare = Effect.fn("ModelResolver.prepare")(function* (selected: Info, variant?: VariantID) {
+    const prepare = Effect.fn("ModelResolver.prepare")(function* (
+      selected: Info,
+      variant?: VariantID,
+      purpose?: CodexResponses.Purpose,
+    ) {
+      const origin = models.catalogProvider(selected)
+      const aliasOrigin = Provider.codexAliasOrigin(origin)
       const provider = yield* providers.get(selected.providerID)
-      const connection = yield* integrations.connection.active(
-        provider?.integrationID ?? Integration.ID.make(selected.providerID),
-      )
+      const integrationID = provider?.integrationID ?? Integration.ID.make(selected.providerID)
+      const guard = yield* integrations.codexResponses({
+        providerID: selected.providerID,
+        integrationID,
+        purpose,
+        aliasOrigin,
+        catalogCurrent: origin !== undefined && origin.provider === provider,
+      })
+      if (origin && origin.provider !== provider) {
+        // An unrelated catalog rebuild need not reject an ordinary request, but do not combine
+        // a retained wire definition with a different provider or discovered source connection.
+        const current = isDeepStrictEqual(origin.provider, provider)
+          ? yield* models.get(selected.providerID, selected.id)
+          : undefined
+        const currentOrigin = current && models.catalogProvider(current)
+        if (
+          !currentOrigin ||
+          currentOrigin.provider !== provider ||
+          IntegrationConnection.key(currentOrigin.sourceConnection) !== IntegrationConnection.key(origin.sourceConnection) ||
+          !isDeepStrictEqual(current, selected)
+        )
+          return yield* new ModelConfigurationError({
+            providerID: selected.providerID,
+            modelID: selected.id,
+            package: selected.package ?? "unknown",
+            detail: "The selected model's provider changed; select it from the current catalog",
+          })
+      }
+      const connection = guard ? undefined : yield* integrations.connection.active(integrationID)
       const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
       const selectedVariant = yield* withVariant(selected, variant)
       const runtimeInfo: RuntimeInfo = {
         ...selectedVariant,
         settings: Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings)),
       }
-      return { provider, credential, runtimeInfo }
+      return { provider, credential, runtimeInfo, guard }
     })
-    const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
-      const { provider, credential, runtimeInfo } = yield* prepare(selected, variant)
-      const model = yield* fromCatalogModel(runtimeInfo, credential, dependencies)
+    const load = Effect.fn("ModelResolver.resolveModel")(function* (
+      selected: Info,
+      variant?: VariantID,
+      purpose?: CodexResponses.Purpose,
+    ) {
+      const { provider, credential, runtimeInfo, guard } = yield* prepare(selected, variant, purpose)
+      const model = yield* (guard
+        ? loadBoundResponses(runtimeInfo, guard, dependencies)
+        : fromCatalogModel(runtimeInfo, credential, dependencies))
       const runtime =
+        !guard &&
         provider?.activation === "enabled" &&
         credential === undefined &&
         !hasConfiguredAuth(runtimeInfo) &&
@@ -552,10 +663,11 @@ export const layer = Layer.effect(
         capabilities: selected.capabilities,
         cost: selected.cost,
         limit: selected.limit,
-        compaction: runtimeInfo.settings?.compaction,
+        compaction: guard ? undefined : runtimeInfo.settings?.compaction,
         cache: runtimeInfo.settings?.cache,
-        // The WebSocket transport can't present a client certificate, so `tls` keeps the model on HTTP.
-        transport: Provider.tls(provider?.settings ?? {}) ? "http" : provider?.settings?.transport,
+        // Bound calls only have an HTTP transport. WebSocket also can't present a client certificate.
+        transport: guard || Provider.tls(provider?.settings ?? {}) ? "http" : provider?.settings?.transport,
+        ...(guard ? { boundResponses: true as const } : {}),
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
       }
     })
@@ -589,10 +701,13 @@ export const layer = Layer.effect(
       return (yield* models.available()).find((model) => hasPackage(model) && Model.supportsText(model))
     })
     return Service.of({
-      resolve: Effect.fn("ModelResolver.resolve")(function* (requested) {
+      resolve: Effect.fn("ModelResolver.resolve")(function* (requested, purpose, routedFrom) {
         const selected = requested ? yield* models.get(requested.providerID, requested.id) : yield* fallback()
         if (!selected) return undefined
-        return yield* load(selected, requested?.variant)
+        // A model hook can change the model on a provider, not the selected login behind that name.
+        if (routedFrom && Provider.codexAliasOrigin(models.catalogProvider(routedFrom)) !==
+            Provider.codexAliasOrigin(models.catalogProvider(selected))) return undefined
+        return yield* load(selected, requested?.variant, purpose)
       }),
       fallback,
       resolveModel: load,

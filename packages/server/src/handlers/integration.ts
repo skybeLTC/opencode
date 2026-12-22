@@ -57,11 +57,13 @@ export const IntegrationHandler = HttpApiBuilder.group(Api, "server.integration"
           const current = yield* statements()
           return yield* response(
             service
-              .list()
+              .directory()
               .pipe(
-                Effect.map((integrations) =>
-                  integrations.filter(
+                Effect.map(({ entries, aliases }) =>
+                  entries.filter(
                     (integration) =>
+                      // A held alias has no connect methods, but must be discoverable for local logout.
+                      aliases.has(integration.id) ||
                       isMcp(integration) ||
                       ManagedPolicy.decision(current, "integration.connect", integration.id) !== "deny",
                   ),
@@ -81,6 +83,20 @@ export const IntegrationHandler = HttpApiBuilder.group(Api, "server.integration"
               message: `Integration not found: ${ctx.params.integrationID}`,
             })
           return yield* response(Effect.succeed(integration))
+        }),
+      )
+      .handle(
+        "integration.codexAlias.rename",
+        Effect.fn(function* (ctx) {
+          const service = yield* Integration.Service
+          yield* authorize(
+            service.renameCodexAlias({
+              from: ctx.params.integrationID,
+              to: ctx.payload.providerID,
+              connectionID: ctx.payload.connectionID,
+            }),
+          )
+          return HttpApiSchema.NoContent.make()
         }),
       )
       .handle(

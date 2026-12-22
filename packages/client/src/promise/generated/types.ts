@@ -4417,6 +4417,15 @@ export type IntegrationCommandCancelInput = {
 
 export type IntegrationCommandCancelOutput = void
 
+export type ExperimentalIntegrationCodexAliasRenameInput = {
+  readonly integrationID: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly connectionID: string
+  readonly providerID: string
+}
+
+export type ExperimentalIntegrationCodexAliasRenameOutput = void
+
 export type ExperimentalIntegrationWellknownAddInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
   readonly url: string

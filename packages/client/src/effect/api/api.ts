@@ -29,9 +29,9 @@ import type { Shell } from "@opencode/schema/shell"
 import type { Generate } from "@opencode/schema/generate"
 import type { Provider } from "@opencode/schema/provider"
 import type { Integration } from "@opencode/schema/integration"
+import type { Credential } from "@opencode/schema/credential"
 import type { Mcp } from "@opencode/schema/mcp"
 import type { PtyTicket } from "@opencode/schema/pty-ticket"
-import type { Credential } from "@opencode/schema/credential"
 import type { PermissionSaved } from "@opencode/schema/permission-saved"
 import type { FileSystem } from "@opencode/schema/filesystem"
 import type { Command } from "@opencode/schema/command"
@@ -1765,6 +1765,17 @@ export interface IntegrationApi<E = never> {
   }
 }
 
+export type ExperimentalIntegrationCodexAliasRenameInput = {
+  readonly integrationID: Integration.ID
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly connectionID: Credential.ID
+  readonly providerID: Integration.ID
+}
+export type ExperimentalIntegrationCodexAliasRenameOutput = void
+export type ExperimentalIntegrationCodexAliasRenameOperation<E = never> = (
+  input: ExperimentalIntegrationCodexAliasRenameInput,
+) => Effect.Effect<ExperimentalIntegrationCodexAliasRenameOutput, E>
+
 export type ExperimentalIntegrationWellknownAddInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
   readonly url: string
@@ -1775,6 +1786,7 @@ export type ExperimentalIntegrationWellknownAddOperation<E = never> = (
 ) => Effect.Effect<ExperimentalIntegrationWellknownAddOutput, E>
 
 export interface ExperimentalIntegrationApi<E = never> {
+  readonly codexAlias: { readonly rename: ExperimentalIntegrationCodexAliasRenameOperation<E> }
   readonly wellknown: { readonly add: ExperimentalIntegrationWellknownAddOperation<E> }
 }
 

@@ -35,12 +35,14 @@ export const CredentialHandler = HttpApiBuilder.group(Api, "server.credential", 
             Effect.catchIf((error) => error instanceof FileSystem.DirectoryNotFoundError, Effect.die),
           )
           const credential = yield* Credential.Service
-          if (ctx.payload.id && (yield* credential.get(ctx.payload.id)))
+          if (ctx.payload.id && (Credential.codexAliases.fromHandle(ctx.payload.id) !== undefined || (yield* credential.get(ctx.payload.id))))
             return yield* new ConflictError({
               resource: ctx.payload.id,
               message: `Credential already exists: ${ctx.payload.id}`,
             })
-          const created = yield* credential.create(ctx.payload)
+          const created = yield* credential.create(ctx.payload).pipe(
+            Effect.mapError((error) => new ConflictError({ resource: error.integrationID, message: error.message })),
+          )
           const entry = entries(yield* credential.list(created.integrationID)).find((item) => item.id === created.id)
           return { data: entry ?? { ...created, active: false } }
         }),

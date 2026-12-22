@@ -96,6 +96,7 @@ const onModels = [
 
 const mockModels = (models: readonly Model.Info[] = onModels) =>
   Layer.mock(Model.Service, {
+    catalogProvider: () => undefined,
     available: (types) => Effect.succeed(models.filter((model) => types?.includes(model.type ?? "chat"))),
   })
 

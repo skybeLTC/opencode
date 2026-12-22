@@ -215,6 +215,13 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
             ),
           },
         }),
+        Spec.make("rename", {
+          description: "rename a saved OpenAI subscription alias locally",
+          params: {
+            from: Argument.String("from").pipe(Argument.withDescription("Current Provider ID")),
+            to: Argument.String("to").pipe(Argument.withDescription("New Provider ID")),
+          },
+        }),
         Spec.make("export", {
           description: "print stored credentials, including secrets, as JSON",
           params: {

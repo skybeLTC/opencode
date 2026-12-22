@@ -154,6 +154,8 @@ import type {
   IntegrationCommandStatusOutput,
   IntegrationCommandCancelInput,
   IntegrationCommandCancelOutput,
+  ExperimentalIntegrationCodexAliasRenameInput,
+  ExperimentalIntegrationCodexAliasRenameOutput,
   ExperimentalIntegrationWellknownAddInput,
   ExperimentalIntegrationWellknownAddOutput,
   McpListInput,
@@ -1191,6 +1193,16 @@ const adaptGroupIntegration = (raw: RawClient["server.integration"]) => ({
   },
 })
 
+const EndpointExperimentalIntegrationCodexAliasRename =
+  (raw: RawClient["server.integration"]) => (input: ExperimentalIntegrationCodexAliasRenameInput) =>
+    preserveEffect<ExperimentalIntegrationCodexAliasRenameOutput>()(
+      raw["integration.codexAlias.rename"]({
+        params: { integrationID: input["integrationID"] },
+        query: { location: input["location"] },
+        payload: { connectionID: input["connectionID"], providerID: input["providerID"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const EndpointExperimentalIntegrationWellknownAdd =
   (raw: RawClient["server.integration"]) => (input: ExperimentalIntegrationWellknownAddInput) =>
     preserveEffect<ExperimentalIntegrationWellknownAddOutput>()(
@@ -1200,6 +1212,7 @@ const EndpointExperimentalIntegrationWellknownAdd =
     )
 
 const adaptGroupExperimentalIntegration = (raw: RawClient["server.integration"]) => ({
+  codexAlias: { rename: EndpointExperimentalIntegrationCodexAliasRename(raw) },
   wellknown: { add: EndpointExperimentalIntegrationWellknownAdd(raw) },
 })
 

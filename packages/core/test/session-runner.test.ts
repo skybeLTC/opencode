@@ -446,6 +446,7 @@ const layer = Layer.unwrap(
       }),
     ])
     const promptModels = Layer.mock(Model.Service, {
+      catalogProvider: () => undefined,
       get: () => Effect.undefined,
       all: () => Effect.succeed([]),
       available: () => Effect.succeed([]),

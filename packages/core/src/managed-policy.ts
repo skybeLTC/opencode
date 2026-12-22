@@ -49,7 +49,7 @@ export function integrationResource(integrationID: string, account?: string) {
 }
 
 /** The organization, or failing that the account, a stored credential belongs to. */
-export function account(value: Credential.Value) {
+export function account(value: Pick<Credential.Value, "metadata">) {
   const metadata = value.metadata
   if (typeof metadata?.orgID === "string" && metadata.orgID) return metadata.orgID
   if (typeof metadata?.accountID === "string" && metadata.accountID) return metadata.accountID

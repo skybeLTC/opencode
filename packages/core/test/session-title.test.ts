@@ -106,6 +106,7 @@ const models = Layer.mock(SessionRunnerModel.Service)({
   },
 })
 const smallModels = Layer.mock(Model.Service, {
+  catalogProvider: () => undefined,
   small: () => Effect.succeed(selectedSmall),
   get: (_providerID, modelID) => Effect.succeed(modelID === selectedPrimary?.id ? selectedPrimary : undefined),
 })

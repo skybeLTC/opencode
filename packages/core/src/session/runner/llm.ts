@@ -317,17 +317,19 @@ const layer = Layer.effect(
             ...(endsTurnTool === undefined ? {} : { endsTurnTool }),
             retryAttempt,
             retry: (cause, error, proposed) =>
-              retry.decide({
-                cause,
-                error,
-                agent: loaded.agent.id,
-                model: loaded.model.ref,
-                hook: prepared.retry,
-                retry: proposed,
-              }),
-            recoverContinuation,
+              loaded.model.boundResponses
+                ? Effect.succeed({ retry: false as const })
+                : retry.decide({
+                    cause,
+                    error,
+                    agent: loaded.agent.id,
+                    model: loaded.model.ref,
+                    hook: prepared.retry,
+                    retry: proposed,
+                  }),
+            recoverContinuation: !loaded.model.boundResponses && recoverContinuation,
             recoverOverflow: Effect.suspend(() =>
-              recoverOverflow
+              !loaded.model.boundResponses && recoverOverflow
                 ? compaction
                     .compact({ reason: "overflow", context: loaded, estimate })
                     .pipe(Effect.map((result) => result.status === "completed"))

@@ -42,10 +42,12 @@ const providers = Layer.mock(Provider.Service, {
   get: () => Effect.undefined,
 })
 const models = Layer.mock(Model.Service, {
+  catalogProvider: () => undefined,
   get: () => Effect.succeed(selected),
 })
 const integrations = Layer.mock(Integration.Service, {
   revision: () => 0,
+  codexResponses: () => Effect.undefined,
   connection: {
     active: () => Effect.undefined,
     resolve: () => Effect.die("unused"),
@@ -332,6 +334,7 @@ describe("image and decision generation", () => {
       ),
   })
   const mediaModels = Layer.mock(Model.Service, {
+    catalogProvider: () => undefined,
     get: (providerID, modelID) =>
       Effect.succeed(
         catalog.find(
@@ -343,6 +346,7 @@ describe("image and decision generation", () => {
   // An OpenCode Console login keeps its server and organization as credential metadata.
   const mediaIntegrations = Layer.mock(Integration.Service, {
     revision: () => 0,
+    codexResponses: () => Effect.undefined,
     connection: {
       active: (id) =>
         Effect.succeed(

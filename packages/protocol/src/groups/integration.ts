@@ -1,4 +1,5 @@
 import { Integration } from "@opencode/schema/integration"
+import { Credential } from "@opencode/schema/credential"
 import { Location } from "@opencode/schema/location"
 import { Form } from "@opencode/schema/form"
 import { Schema } from "effect"
@@ -39,6 +40,23 @@ export const IntegrationGroup = HttpApiGroup.make("server.integration")
           identifier: "integration.get",
           summary: "Get integration",
           description: "Retrieve one integration and its authentication methods.",
+        }),
+      ),
+  )
+  .add(
+    HttpApiEndpoint.put("integration.codexAlias.rename", "/api/experimental/integration/:integrationID/codex-alias", {
+      params: { integrationID: Integration.ID },
+      query: LocationQuery,
+      payload: Schema.Struct({ connectionID: Credential.ID, providerID: Integration.ID }),
+      success: HttpApiSchema.NoContent,
+      error: InvalidRequestError,
+    })
+      .annotateMerge(locationQueryOpenApi)
+      .annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.integration.codexAlias.rename",
+          summary: "Rename an OpenAI subscription alias",
+          description: "Experimental: may change without compatibility guarantees. Rename a saved OpenAI subscription alias locally without changing the OAuth grant or Session model selections.",
         }),
       ),
   )

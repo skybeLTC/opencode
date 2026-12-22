@@ -162,6 +162,8 @@ export interface Options<State, Editor> {
    * Resource reconciliation owns its execution scope and coordination.
    */
   readonly notify?: (state: State) => Effect.Effect<void>
+  /** For observers that load read-time dependencies before rebuilding the State. */
+  readonly notifyWithReadDependencies?: () => Effect.Effect<void>
 }
 
 export interface Interface<State, Editor> extends Transformable<Editor> {
@@ -215,6 +217,7 @@ export function create<State, Editor>(options: Options<State, Editor>): Interfac
   // One stable value per State, so a batch's notification Set holds it at most once.
   const notify: Effect.Effect<void> = Effect.gen(function* () {
     if (closed) return
+    if (options.notifyWithReadDependencies) return yield* options.notifyWithReadDependencies()
     const value = get()
     if (options.notify) yield* options.notify(value)
   }).pipe(Effect.withSpan("State.notify"))

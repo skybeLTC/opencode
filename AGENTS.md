@@ -3,6 +3,12 @@
 - This repository does not use Changesets. Do not add `.changeset` files; follow the existing release workflow instead.
 - The default branch is `dev`. Base branches and worktrees on `origin/dev`, target PRs at `dev`, and diff against `origin/dev` unless told otherwise.
 
+## Plugin-first design and compatibility
+
+- Before implementing, migrating, or upgrading a customization, check the target version's native behavior and public plugin APIs. Prefer native behavior when it meets the required contract. Otherwise evaluate a standalone plugin, then a minimal core extension with feature logic in the plugin, then core-only implementation. Move to the next option only after documenting why the preceding option cannot meet the functional, security, or consistency requirements.
+- Keep separately distributed plugins in their own repositories. In each plugin's `COMPATIBILITY.md`, record the plugin commit and version if available, the exact OpenCode source repository and version, the inclusive first supported commit in that lineage, the tested commit, required core changes, and test scope and results. Use full commit IDs. A fork-only result does not establish upstream compatibility, and the first supported commit does not imply that every descendant has been tested.
+- On an upgrade or a new commit within the same version, test each unchanged plugin separately. Append a documentation-only compatibility record for a pass. If incompatible, record the first incompatible commit as the exclusive end of the prior mapping when known; otherwise record only the observed failure. Re-evaluate the implementation options, fix and retest. When plugin code must change, keep the fix and the subsequent verified compatibility record in separate commits. Never record an untested or failed combination as supported.
+
 ## Live TUI Testing
 
 - Run `bun run dev:live` from a development worktree to test its TUI against the currently elected `opencode` background server and live sessions.

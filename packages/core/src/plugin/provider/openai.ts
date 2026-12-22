@@ -1,11 +1,16 @@
 import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/effect/integration"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionRequest } from "@opencode/plugin/effect/session"
-import { Deferred, Effect, Exit, Option, Schema, Semaphore } from "effect"
+import { Deferred, Effect, Exit, Schema, Semaphore } from "effect"
 import type { Server } from "node:http"
 import { App } from "../../app.js"
 import { Credential } from "../../credential.js"
+import { Config } from "../../config.js"
 import { Integration } from "../../integration.js"
+import { CodexResponses } from "../../integration/codex-responses.js"
+import { installedManagedAccountPlugin } from "../../integration/managed-account-plugin.js"
+import { ManagedPolicy } from "../../managed-policy.js"
+import type { Model } from "../../model.js"
 import { OauthCallbackPage } from "../../oauth/page.js"
 import { OauthRedirect } from "../../oauth/redirect.js"
 import { Provider } from "../../provider.js"
@@ -23,9 +28,9 @@ const callbackFallbackPort = 1457
 const callbackBindAttempts = 10
 const callbackBindRetryDelay = 200
 const pollingSafetyMargin = 3000
-const codexBaseURL = "https://chatgpt.com/backend-api/codex"
-const browserMethodID = Integration.MethodID.make("chatgpt-browser")
-const headlessMethodID = Integration.MethodID.make("chatgpt-headless")
+const codexBaseURL = CodexResponses.baseURL
+const browserMethodID = CodexResponses.browserMethodID
+const headlessMethodID = CodexResponses.headlessMethodID
 // Used when the catalog has no Codex list: Codex rejects gpt-5.5 and older models, including gpt-5.3-codex-spark,
 // for ChatGPT accounts.
 const codexDisallowed = new Set(["gpt-5.6"])
@@ -43,17 +48,6 @@ type TokenResponse = {
   refresh_token: string
   expires_in?: number
 }
-
-const Claims = Schema.fromJsonString(
-  Schema.Struct({
-    chatgpt_account_id: Schema.optional(Schema.String),
-    organizations: Schema.optional(Schema.Array(Schema.Struct({ id: Schema.String }))),
-    "https://api.openai.com/auth": Schema.optional(
-      Schema.Struct({ chatgpt_account_id: Schema.optional(Schema.String) }),
-    ),
-  }),
-)
-const decodeClaims = Schema.decodeUnknownOption(Claims)
 
 const browser = (app: App.Info, integrationID: Integration.ID) =>
   ({
@@ -236,10 +230,56 @@ const headless = (app: App.Info, integrationID: Integration.ID) =>
     refresh: (value) => refresh(headlessMethodID, value, app),
   }) satisfies IntegrationOAuthMethodRegistration
 
-export const codexMethods = (app: App.Info, integrationID: Integration.ID) => [
+const codexMethods = (app: App.Info, integrationID: Integration.ID) => [
   browser(app, integrationID),
   headless(app, integrationID),
 ]
+
+function aliasUseDenial(
+  policies: ReturnType<typeof ManagedPolicy.statements>,
+  target: Integration.ID,
+  account?: string,
+) {
+  const provider = ManagedPolicy.match(policies, "provider.use", target)
+  if (provider?.effect === "deny") return provider
+  if (account === undefined) return
+  const integration = ManagedPolicy.match(policies, "integration.use", ManagedPolicy.integrationResource(target, account))
+  if (integration?.effect === "deny") return integration
+}
+
+/** Internal policy for the two alias login slots; the native authorization method handles only OAuth. */
+export function codexAliasPolicy(config: Config.Interface, pluginEntry?: string) {
+  const policies = config.entries().pipe(Effect.map(ManagedPolicy.statements))
+  const pluginAllowed = (current: ReturnType<typeof ManagedPolicy.statements>) =>
+    pluginEntry === undefined || ManagedPolicy.decision(current, "plugin.use", pluginEntry) !== "deny"
+  return {
+    check: (target, account, operation) => Effect.gen(function* () {
+      const current = yield* policies
+      if (!pluginAllowed(current))
+        return yield* new Integration.AuthorizationError({ cause: new Error("Managed account plugin is blocked by policy") })
+      for (const id of operation === "login" ? [Integration.ID.make("openai"), target] : [target]) {
+        const connect = ManagedPolicy.match(current, "integration.connect", id)
+        if (connect?.effect === "deny")
+          return yield* new Integration.AuthorizationError({ cause: new Error(`${connect.message}: connecting ${id} is not allowed`) })
+      }
+      const denied = aliasUseDenial(current, target, account)
+      if (denied)
+        return yield* new Integration.AuthorizationError({ cause: new Error(`${denied.message}: using ${target} is not allowed`) })
+    }),
+    allowsUse: (target, account) => policies.pipe(Effect.map((current) => pluginAllowed(current) && !aliasUseDenial(current, target, account))),
+  } satisfies Pick<Parameters<Integration.Interface["registerCodexAliasOAuth"]>[0], "check" | "allowsUse">
+}
+
+function codexModelEligible(model: Model.Info, plan: ReadonlySet<string> | undefined) {
+  if (plan) return plan.has(model.id)
+  if (Schema.is(Schema.Struct({ mode: Schema.Literal("pro") }))(model.body?.reasoning)) return false
+  const apiID = model.modelID ?? model.id
+  if (model.type === "image") return codexImageModels.has(apiID)
+  const match = apiID.match(/^gpt-(\d+)(?:\.(\d+))?/)
+  const major = Number(match?.[1])
+  const minor = Number(match?.[2] ?? 0)
+  return !codexDisallowed.has(apiID) && Boolean(match) && (major > 5 || (major === 5 && minor > 5))
+}
 
 export const OpenAIPlugin = define({
   id: "opencode.provider.openai",
@@ -261,10 +301,29 @@ export const OpenAIPlugin = define({
       )
     })
 
+    const openai = Integration.ID.make("openai")
+    const methods = codexMethods(ctx.app, openai)
+    const integrations = yield* Integration.Service
+    const config = yield* Config.Service
     yield* ctx.integration.transform((editor) => {
-      for (const registration of codexMethods(ctx.app, Integration.ID.make("openai")))
-        editor.method.update(registration)
+      for (const method of methods) editor.method.update(method)
     })
+    const extension = yield* installedManagedAccountPlugin(config).pipe(
+      Effect.catch((error) => Effect.logWarning(error.message).pipe(Effect.as(undefined))),
+    )
+    if (extension?.adapter.integrationID === openai) {
+      const { adapter } = extension
+      const policy = codexAliasPolicy(config, extension.entry)
+      for (const method of adapter.methods) {
+        const native = methods.find((candidate) => candidate.method.id === method.native)
+        if (!native) continue
+        yield* integrations.registerCodexAliasOAuth({
+          ...policy,
+          adapter,
+          native,
+        })
+      }
+    }
     yield* load()
     // Temporary: the Codex list from models.dev, see openai-subscription-models.ts.
     const plan = yield* OpenAISubscriptionModels.track("openai-codex", ctx.provider.reload())
@@ -295,25 +354,7 @@ export const OpenAIPlugin = define({
         // subscription covers usage, so hide the rest and zero the cost.
         models.update(model.providerID, model.id, (draft) => {
           if (!chatgpt) return
-          if (plan.current) {
-            if (plan.current.has(draft.id)) draft.cost = []
-            else draft.enabled = false
-            return
-          }
-          if (Schema.is(Schema.Struct({ mode: Schema.Literal("pro") }))(draft.body?.reasoning)) {
-            draft.enabled = false
-            return
-          }
-          const apiID = draft.modelID ?? draft.id
-          if (draft.type === "image") {
-            if (codexImageModels.has(apiID)) draft.cost = []
-            else draft.enabled = false
-            return
-          }
-          const match = apiID.match(/^gpt-(\d+)(?:\.(\d+))?/)
-          const major = Number(match?.[1])
-          const minor = Number(match?.[2] ?? 0)
-          if (codexDisallowed.has(apiID) || !match || !(major > 5 || (major === 5 && minor > 5))) {
+          if (!codexModelEligible(draft, plan.current)) {
             draft.enabled = false
             return
           }
@@ -436,17 +477,5 @@ function authorizeURL(redirect: string, pkce: Pkce, state: string) {
 }
 
 function extractAccountID(tokens: TokenResponse) {
-  return claim(tokens.id_token) ?? claim(tokens.access_token)
-}
-
-function claim(token: string) {
-  const part = token.split(".")[1]
-  if (!part) return
-  const claims = Option.getOrUndefined(decodeClaims(Buffer.from(part, "base64url").toString()))
-  if (!claims) return
-  return (
-    claims.chatgpt_account_id ??
-    claims["https://api.openai.com/auth"]?.chatgpt_account_id ??
-    claims.organizations?.[0]?.id
-  )
+  return CodexResponses.accountClaim(tokens.id_token) ?? CodexResponses.accountClaim(tokens.access_token)
 }

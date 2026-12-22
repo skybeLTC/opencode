@@ -77,6 +77,8 @@ export interface Editor {
 
 export interface Interface extends State.Transformable<Editor> {
   readonly get: (providerID: Provider.ID, modelID: ID) => Effect.Effect<Info | undefined>
+  /** Internal provenance of this exact catalog result, not a second read of the current provider. */
+  readonly catalogProvider: (model: Info) => Provider.Definition | undefined
   readonly all: () => Effect.Effect<readonly Info[]>
   /** Enabled models of the given types, chat when none are given. Only chat models are offered for sessions. */
   readonly available: (types?: readonly Model.Type[]) => Effect.Effect<readonly Info[]>
@@ -106,9 +108,11 @@ const layer = Layer.effect(
       }),
       editor: (data) => {
         // Definitions are shared across Locations; a provider's map and a model are copied before their first edit.
+        const protectedProvider = (id: Provider.ID) => Provider.codexAliasOrigin(input?.records.get(id)) !== undefined
         const owned = new WeakSet<ReadonlyMap<ID, Info>>()
         const drafts = new WeakSet<Info>()
         const writable = (providerID: Provider.ID) => {
+          if (protectedProvider(providerID)) return undefined
           const current = data.models.get(providerID)
           if (!current) return undefined
           if (owned.has(current)) return current as Map<ID, Info>
@@ -165,8 +169,8 @@ const layer = Layer.effect(
             },
           },
           provider: {
-            list: () => Array.from(input?.records.values() ?? []),
-            get: (providerID) => input?.records.get(providerID),
+            list: () => Array.from(input?.records.values() ?? []).filter((definition) => !Provider.codexAliasOrigin(definition)),
+            get: (providerID) => protectedProvider(providerID) ? undefined : input?.records.get(providerID),
           },
         }
       },
@@ -184,7 +188,8 @@ const layer = Layer.effect(
         }
       | undefined
     // An unedited model keeps its shared definition object across rebuilds, so its merged output is reusable.
-    const merged = new WeakMap<Info, { provider: Provider.Info | undefined; model: Info }>()
+    const merged = new WeakMap<Info, { definition: Provider.Definition | undefined; model: Info }>()
+    const origins = new WeakMap<Info, Provider.Definition>()
     const read = Effect.fn("Model.snapshot")(function* () {
       while (true) {
         const current = yield* providers.snapshot()
@@ -199,13 +204,14 @@ const layer = Layer.effect(
         if (current !== (yield* providers.snapshot())) continue
         const byProvider = new Map(
           Array.from(data.models, ([providerID, models]) => {
-            const provider = current.records.get(providerID)?.provider
+            const definition = current.records.get(providerID)
+            const provider = definition?.provider
             return [
               providerID,
               new Map(
                 Array.from(models, ([id, model]) => {
                   const reusable = merged.get(model)
-                  if (reusable && reusable.provider === provider) return [id, reusable.model]
+                  if (reusable && reusable.definition === definition) return [id, reusable.model]
                   const value = {
                     ...model,
                     ...(provider?.canonical === undefined ? {} : { canonical: provider.canonical }),
@@ -221,7 +227,8 @@ const layer = Layer.effect(
                     headers: Provider.mergeHeaders(provider?.headers, model.headers),
                     body: Provider.mergeOverlay(provider?.body, model.body),
                   } satisfies Info
-                  merged.set(model, { provider, model: value })
+                  merged.set(model, { definition, model: value })
+                  if (definition) origins.set(value, definition)
                   return [id, value]
                 }),
               ),
@@ -238,7 +245,12 @@ const layer = Layer.effect(
         byProvider.forEach((models) =>
           models.forEach((model, id) => {
             const base = model.experimental?.speed?.base
-            if (base && model.enabled && !models.get(base)?.enabled) models.set(id, { ...model, enabled: false })
+            if (base && model.enabled && !models.get(base)?.enabled) {
+              const disabled = { ...model, enabled: false }
+              const definition = origins.get(model)
+              if (definition) origins.set(disabled, definition)
+              models.set(id, disabled)
+            }
           }),
         )
         // Non-chat models (image, decision…) only show up when listed by type, so nothing that
@@ -295,6 +307,7 @@ const layer = Layer.effect(
       get: Effect.fn("Model.get")((providerID, modelID) =>
         read().pipe(Effect.map((value) => value.byProvider.get(providerID)?.get(modelID))),
       ),
+      catalogProvider: (model) => origins.get(model),
       all: Effect.fn("Model.all")(() => read().pipe(Effect.map((value) => value.all))),
       available: Effect.fn("Model.available")((types?: readonly Model.Type[]) =>
         read().pipe(

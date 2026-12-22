@@ -41,3 +41,46 @@
 自行維護的 build 應在 CLI 的 global config 設定 `"update": "disable"`，避免背景更新檢查與自動安裝。Updater 依序讀取有效 global config 目錄下的 `config.json`、`opencode.json`、`opencode.jsonc`，以最後一個可解析的 policy 為準；未設定時預設 `notify`。請核對實際啟動環境讀到的 global config，不要只在 `OPENCODE_CONFIG` 指向的 profile 設定它。隔離測試執行 candidate binary 時必須另外設定 `OPENCODE_DISABLE_AUTOUPDATE=true`。Build helper 內的版本檢查也明確設定此環境變數。只有專門驗證 updater policy 的隔離測試 fixture 可以暫時移除該變數，且必須攔截 release 查詢、不得執行實際安裝。
 
 這些設定不會禁用手動 `opencode upgrade` 或 TUI 手動更新入口。維護這個 fork 時，使用本指南的 stable 採用與重建流程，不使用 upstream 手動更新入口替換自編 binary。
+
+## 從已發布的版本部署 Linux x64 CLI
+
+僅在要部署已審查且已發布的 commit 時使用本節。本例在 Linux x64 glibc 主機建置同架構產物。先在獨立的乾淨 clone 核對完整 commit、`bun.lock`、`package.json` 指定的 Bun 版本及 Node 24。建置只使用此 checkout 和核准下載的相依套件，不引用另一個 checkout、既有試用 binary 或本機登入資料。以下從 repo 根執行；缺工具、依賴安裝失敗或產物版本不符就停止，不替換任何已安裝入口。
+
+```bash
+(
+  set -e
+  ELECTRON_SKIP_BINARY_DOWNLOAD=1 bun install --frozen-lockfile
+  version="2.4.3-sky.$(git rev-parse --short=10 HEAD)"
+  cd packages/cli
+  unset OPENCODE_PTY_BIN OPENCODE_MODELS_SNAPSHOT OPENCODE_RELEASE_NOTES BUN_COMPILE_RELEASE
+  OPENCODE_VERSION="$version" OPENCODE_CHANNEL=latest OPENCODE_TARGET=linux-x64 \
+    bun --no-install --no-env-file run script/build.ts --skip-install
+)
+```
+
+`ELECTRON_SKIP_BINARY_DOWNLOAD=1` 只略過此 CLI 建置不需要的 Electron 桌面執行檔下載。`--skip-install` 使用前一步已安裝的本機架構相依套件，不再由建置程式重裝；若缺 native 套件，就停在相依套件核對。產物為 `packages/cli/dist/cli-linux-x64/bin/opencode`（glibc，含 Web UI）。建置後重核 Git 已追蹤的來源及 lockfile 未改。先用獨立 HOME、XDG 與 DB 驗 `--version` 符合 `2.4.3-sky.<short HEAD>`，並記錄產物 SHA-256。這只驗建置，不代表既有 profile 可直接啟動。
+
+部署前確認本機 V2 profile、私有目錄、DB、設定來源、CA 路徑及 managed service 目前的歸屬。若已有 V2，先確認停服不會中斷工作，再由有權限的一方停止已核對的 V2 服務；不碰 V1 的資料或程序。把已核對的成品放在 `~/.local/share/opencodeV2/` 的獨立版本路徑，讓同目錄的 `bin/opencode` 指到該成品。保留原本的 config、data、state、cache 與 DB，不複製既有登入。以下入口應放在 `~/.local/share/opencodeV2/opencode`；先由操作人確認同一 config 目錄內的 `profile.jsonc` 已指向要載入的本機設定，並備妥 `cache/tmp`。勿把私有設定或 CA 放進 repo。
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+root="$HOME/.local/share/opencodeV2"
+profile="$root/config/opencode/profile.jsonc"
+if [[ ! -r "$profile" || ! -d "$root/cache/tmp" || ! -x "$root/bin/opencode" ]]; then
+  printf '%s\n' 'V2 profile, temporary directory, or binary is not ready.' >&2
+  exit 1
+fi
+
+unset OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT OPENCODE_SIMULATE
+unset OPENAI_API_KEY OPENAI_BASE_URL NODE_TLS_REJECT_UNAUTHORIZED OTEL_EXPORTER_OTLP_ENDPOINT
+export XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data"
+export XDG_STATE_HOME="$root/state" XDG_CACHE_HOME="$root/cache" TMPDIR="$root/cache/tmp"
+export OPENCODE_CONFIG="$profile" OPENCODE_DB="$root/data/opencode/opencode.db"
+export OPENCODE_DISABLE_AUTOUPDATE=true
+exec "$root/bin/opencode" "$@"
+```
+
+入口不整批清除 `OPENCODE_*`；保留操作人選用的診斷開關及 `NODE_EXTRA_CA_CERTS`。已啟動的 managed service 不會因另開一次 CLI 改變自己的環境；saved env 也可能覆寫服務收到的值。**啟動前**先排除指向其他 DB、設定或認證的不明 saved env，不符就不啟動。**啟動後、登入前**確認執行檔、loopback listener、資料庫 FD、服務登記與實際環境相符；不符就不輸入認證。確認兩個所選 OpenAI 訂閱別名可同時登入、各自取得模型回覆後，才將 `~/.local/bin/opencode` 指向 `~/.local/share/opencodeV2/opencode`。使用 `command opencode` 的 Shell alias 可沿用，不需要新增帶環境後綴的日常指令。
+
+持久訂閱別名另需一個相容的 operator-installed managed account adapter，本 repo 不隨 CLI 發布該 adapter。使用獨立取得、已審查的版本，依其 `COMPATIBILITY.md` 確認宿主與 adapter 的提交配對。managed service 的操作人環境需同時設定 `OPENCODE_MANAGED_ACCOUNT_PLUGIN`（已核對的絕對 `.mjs` 路徑）與 `OPENCODE_MANAGED_ACCOUNT_PLUGIN_SHA256`（該檔 SHA-256）；不得從專案設定取得。確認 service 實際收到同一組 pin 且 `plugin.use` 政策允許。未載入時不出現額外的 OAuth 方法、不使用已存別名出站，不以停用政策或改走其他帳號繞過。

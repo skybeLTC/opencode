@@ -128,10 +128,13 @@ const layer = Layer.effect(
           request.agent !== pin.agent || !SessionRouterPin.sameModel(ref, pin.model) ||
           !SessionRouterPin.sameModel(model, pin.model)
         )) return yield* new ModelUnavailableError({ providerID: pin.model.providerID, modelID: pin.model.id })
-        if (model.providerID === ref.providerID && model.id === ref.id && model.variant === ref.variant)
-          return yield* resolver.resolveModel(selected.info, selected.variant)
+        const purpose = request.kind === "primary"
+          ? "session-primary"
+          : request.kind === "generate" ? "session-generate" : undefined
+        if (model.providerID === ref.providerID && model.id === ref.id)
+          return yield* resolver.resolveModel(selected.info, model.variant, purpose)
         // Same provider only: the model may be hidden from the picker, and its credentials and hooks stay the selection's.
-        const resolved = model.providerID === ref.providerID ? yield* resolver.resolve(model) : undefined
+        const resolved = model.providerID === ref.providerID ? yield* resolver.resolve(model, purpose, selected.info) : undefined
         if (resolved) return resolved
         return yield* new ModelUnavailableError({ providerID: model.providerID, modelID: model.id })
       }),

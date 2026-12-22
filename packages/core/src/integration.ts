@@ -1,6 +1,7 @@
 export * as Integration from "./integration.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { EffectFlock } from "@opencode/util/effect-flock"
 import {
   Cause,
   Clock,
@@ -19,10 +20,16 @@ import {
   Types,
 } from "effect"
 import { Integration } from "@opencode/schema/integration"
+import type { Provider } from "@opencode/schema/provider"
 import { Credential } from "./credential.js"
+import { Database } from "./database/database.js"
 import { State } from "./state.js"
 import { Bus } from "./bus.js"
 import { IntegrationConnection } from "./integration/connection.js"
+import { CodexResponses } from "./integration/codex-responses.js"
+import type { ManagedAccountPlugin } from "./integration/managed-account-plugin.js"
+import { CodexAliasNamespace } from "./integration/codex-alias-namespace.js"
+import { ManagedPolicy } from "./managed-policy.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
 import { Form } from "./form.js"
@@ -153,10 +160,39 @@ type Entry = {
   ref: Types.DeepMutable<Ref>
   methods: Method[]
   implementations: Map<MethodID, OAuthImplementation>
+  aliasOAuth: Map<MethodID, CodexAliasOAuth>
 }
 
 type Data = {
   integrations: Map<ID, Entry>
+}
+
+type CodexAlias = {
+  readonly providerID: Provider.ID
+  readonly integrationID: ID
+}
+
+type CodexAliasOAuth = {
+  readonly native: OAuthImplementation
+  readonly adapter: ManagedAccountPlugin
+  /** Checks current policy before login and at the write, including the policy account once known. */
+  readonly check: (target: ID, account: string | undefined, operation: "login" | "rename") => Effect.Effect<void, AuthorizationError>
+  /** Checks use policy without applying connect-only restrictions to an existing login. */
+  readonly allowsUse: (target: ID, account: string) => Effect.Effect<boolean>
+}
+
+const openai = ID.make("openai")
+const isManagedMethod = (integrationID: ID, methodID: MethodID) =>
+  integrationID === openai && CodexResponses.isManagedSlot(methodID)
+const aliasForm = [
+  { type: "string", key: "providerID", title: "Provider ID", required: true, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+] as const satisfies readonly Form.Field[]
+
+const aliasAccount = (registration: CodexAliasOAuth, value: Credential.OAuth) => {
+  const account = value.metadata?.accountID
+  if (typeof account !== "string" || !/^[A-Za-z0-9_-]+$/.test(account)) return
+  const claim = registration.adapter.grant.accountClaim(CodexResponses.bearerClaims(value.access) ?? {})
+  if (claim === undefined || claim === account) return account
 }
 
 export type Editor = {
@@ -171,6 +207,8 @@ export type Editor = {
   }
 }
 
+type RegistryEditor = Editor & { registerCodexAliasOAuth: (registration: CodexAliasOAuth) => void }
+
 export interface Interface extends State.Transformable<Editor> {
   /** Revision of integration definitions; credential values remain owned by Credential. */
   readonly revision: () => number
@@ -179,6 +217,28 @@ export interface Interface extends State.Transformable<Editor> {
   readonly get: (id: ID) => Effect.Effect<Info | undefined>
   /** Returns all integrations with their methods and current connections. */
   readonly list: () => Effect.Effect<Info[]>
+  /** @internal A single alias inventory for both the Provider fold and Integration connection projection. */
+  readonly directory: (options?: { readonly catalog: true }) => Effect.Effect<{
+    readonly entries: Info[]
+    readonly aliases: ReadonlyMap<ID, Credential.ID>
+    readonly usableAliases: ReadonlyMap<ID, Credential.ID>
+  }>
+  /** @internal Registers a scoped alias login backed by a built-in OpenAI OAuth method. Not exposed by PluginHost. */
+  readonly registerCodexAliasOAuth: (registration: CodexAliasOAuth) => Effect.Effect<State.Registration, never, Scope.Scope>
+  /** @internal Renames one local subscription alias without exchanging or revoking its grant. */
+  readonly renameCodexAlias: (input: {
+    readonly from: ID
+    readonly to: ID
+    readonly connectionID: Credential.ID
+  }) => Effect.Effect<void, AuthorizationError>
+  /** @internal Request capability, not a credential read. Ordinary providers have no binding. */
+  readonly codexResponses: (
+    alias: CodexAlias & {
+      readonly purpose?: CodexResponses.Purpose
+      readonly aliasOrigin?: Credential.ID
+      readonly catalogCurrent: boolean
+    },
+  ) => Effect.Effect<CodexResponses.Binding | undefined, AuthorizationError>
   readonly connection: {
     /** Returns the active connection for one integration. */
     readonly active: (id: ID) => Effect.Effect<IntegrationConnection.Info | undefined>
@@ -267,6 +327,7 @@ const terminalRetention = Duration.toMillis(Duration.minutes(1))
 const scrubInterval = Duration.seconds(30)
 
 type AttemptTime = { created: number; expires: number }
+type AliasAttempt = { readonly target: ID; readonly registration: CodexAliasOAuth }
 type PendingAttempt = {
   status: "pending"
   completing: boolean
@@ -275,6 +336,7 @@ type PendingAttempt = {
   integrationID: ID
   methodID: MethodID
   label?: string
+  alias?: AliasAttempt
   scope: Scope.Closeable
   time: AttemptTime
 }
@@ -305,6 +367,20 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const credentials = yield* Credential.Service
     const bus = yield* Bus.Service
+    const database = yield* Database.Service
+    const flock = yield* EffectFlock.Service
+    const namespace = yield* CodexAliasNamespace.Service
+    const aliasList = Credential.codexAliases.list().pipe(Effect.provideService(Database.Service, database))
+    const aliasPolicyInventory = Credential.codexAliases.policyInventory().pipe(Effect.provideService(Database.Service, database))
+    const findAlias = (id: ID) =>
+      Credential.codexAliases.find(id).pipe(Effect.provideService(Database.Service, database))
+    const readAlias = (id: ID) =>
+      Credential.codexAliases.get(id).pipe(Effect.provideService(Database.Service, database))
+    const removeAlias = (id: Credential.ID) =>
+      Credential.codexAliases.remove(id, commitAlias).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(Bus.Service, bus),
+      )
     const processes = yield* AppProcess.Service
     const scope = yield* Scope.Scope
     const attempts = SynchronizedRef.makeUnsafe(new Map<AttemptID, AttemptEntry>())
@@ -313,15 +389,16 @@ const layer = Layer.effect(
     const statuses = new Map<string, IntegrationConnection.Status>()
     const statusKey = (integrationID: ID, connection: IntegrationConnection.Info) =>
       `${integrationID}:${IntegrationConnection.key(connection)}`
-    const state = State.create<Data, Editor>({
+    const state = State.create<Data, RegistryEditor>({
       name: "integration",
-      initial: () => ({ integrations: new Map<ID, Entry>() }),
+      initial: () => ({ integrations: new Map() }),
       editor: (editor) => {
         const ensure = (id: ID): Entry => {
           const current = editor.integrations.get(id) ?? {
             ref: { id, name: id },
             methods: [],
             implementations: new Map(),
+            aliasOAuth: new Map(),
           }
           if (!editor.integrations.has(id)) editor.integrations.set(id, current)
           return current
@@ -335,9 +412,29 @@ const layer = Layer.effect(
             current.ref.id = id
           },
           remove: (id) => editor.integrations.delete(id),
+          registerCodexAliasOAuth: (registration) => {
+            const methodID = CodexResponses.managedSlot(registration.native.method.id)
+            const slot = registration.adapter.methods.find((entry) => entry.native === registration.native.method.id)
+            if (
+              registration.native.integrationID !== openai || registration.adapter.integrationID !== openai ||
+              !slot || !methodID || slot.slot !== methodID ||
+              !CodexResponses.acceptsManagedTransport(registration.adapter.request)
+            ) throw new Error("Managed account plugin is not bound to this native method and transport")
+            const current = ensure(openai)
+            if (current.aliasOAuth.has(methodID)) throw new Error("Alias OAuth method already registered")
+            current.aliasOAuth.set(methodID, registration)
+            current.methods.push({
+              id: methodID,
+              type: "oauth",
+              label: slot.label,
+              form: aliasForm,
+            })
+          },
           method: {
             list: (integrationID) => editor.integrations.get(integrationID)?.methods ?? [],
             update: (implementation) => {
+              if ("id" in implementation.method && isManagedMethod(implementation.integrationID, implementation.method.id))
+                return
               const current = ensure(implementation.integrationID)
               const index = current.methods.findIndex((method) => sameMethod(method, implementation.method))
               if (index === -1) current.methods.push(implementation.method)
@@ -347,6 +444,7 @@ const layer = Layer.effect(
               }
             },
             remove: (integrationID, method) => {
+              if ("id" in method && isManagedMethod(integrationID, method.id)) return
               const current = editor.integrations.get(integrationID)
               if (!current) return
               const index = current.methods.findIndex((candidate) => sameMethod(candidate, method))
@@ -364,6 +462,7 @@ const layer = Layer.effect(
         () => bus.publish(Integration.Event.Updated, {}).pipe(Effect.asVoid),
       ),
     })
+    yield* namespace.track({ revision: state.revision, occupied: (id) => state.get().integrations.has(ID.make(id)) })
 
     const sorted = new WeakMap<Map<ID, Entry>, Entry[]>()
     const sortedEntries = () => {
@@ -376,14 +475,17 @@ const layer = Layer.effect(
     }
 
     const createCredential = Effect.fnUntraced(function* (input: Parameters<Credential.Interface["create"]>[0]) {
-      if (input.label !== undefined) return yield* credentials.create(input)
-      const name = state.get().integrations.get(input.integrationID)?.ref.name ?? input.integrationID
-      const labels = new Set((yield* credentials.list(input.integrationID)).map((credential) => credential.label))
-      const label =
-        Array.from({ length: labels.size + 1 }, (_, index) => (index === 0 ? name : `${name} ${index + 1}`)).find(
-          (candidate) => !labels.has(candidate),
-        ) ?? name
-      return yield* credentials.create({ ...input, label })
+      yield* requireOrdinaryTarget(input.integrationID)
+      let label = input.label
+      if (label === undefined) {
+        const name = state.get().integrations.get(input.integrationID)?.ref.name ?? input.integrationID
+        const labels = new Set((yield* credentials.list(input.integrationID)).map((credential) => credential.label))
+        label =
+          Array.from({ length: labels.size + 1 }, (_, index) => (index === 0 ? name : `${name} ${index + 1}`)).find(
+            (candidate) => !labels.has(candidate),
+          ) ?? name
+      }
+      return yield* authorize(credentials.create({ ...input, label }))
     })
 
     const resolveConnections = (entry: Entry | undefined, saved: readonly Credential.Info[]) => {
@@ -402,6 +504,144 @@ const layer = Layer.effect(
       return [...credentials, ...env]
     }
 
+    const aliasAuthorization = (message: string) => new AuthorizationError({ cause: new Error(message) })
+    const idInUse = (id: ID) => aliasAuthorization(`Provider ID already in use: ${id}`)
+    const aliasNames = aliasList.pipe(Effect.map((rows) => new Set<string>(rows.map((row) => row.integrationID))))
+    const requireOrdinaryTarget = Effect.fnUntraced(function* (id: ID) {
+      if (yield* namespace.read(findAlias(id)))
+        return yield* aliasAuthorization("This Provider ID belongs to an OpenAI subscription login")
+    })
+    const occupied = (target: ID, aliases: ReadonlySet<string>) =>
+      target === openai || aliases.has(target) || namespace.occupied(target, aliases)
+    const checkAliasTarget = Effect.fnUntraced(function* (target: ID) {
+      const inventory = Effect.gen(function* () {
+        const alreadySaved = (yield* credentials.list(target)).length > 0
+        return { alreadySaved, aliases: yield* aliasNames }
+      })
+      if (yield* namespace.project(inventory, ({ alreadySaved, aliases }) => alreadySaved || occupied(target, aliases)))
+        return yield* idInUse(target)
+    })
+    const commitAlias: CodexAliasNamespace.Admission<AuthorizationError> = (write) =>
+      Effect.scoped(Effect.gen(function* () {
+        const commitScope = yield* Scope.Scope
+        // Acquire SQLite first; hold the catalog barrier until COMMIT or ROLLBACK, not just the last statement.
+        return yield* database.db.transaction(() => Effect.gen(function* () {
+          yield* namespace.beginCommit.pipe(Scope.provide(commitScope))
+          return yield* write
+        }), { behavior: "immediate" }).pipe(
+          Effect.mapError((cause) => cause instanceof AuthorizationError ? cause : new AuthorizationError({ cause })),
+        )
+      }))
+    const admitAlias = (
+      target: ID,
+      current: () => boolean,
+      check: Effect.Effect<void, AuthorizationError>,
+    ): CodexAliasNamespace.Admission<AuthorizationError> =>
+      (write) => commitAlias(Effect.gen(function* () {
+        const aliases = yield* aliasNames
+        if (!current()) return yield* aliasAuthorization("OpenAI subscription login is no longer available")
+        yield* check
+        if (occupied(target, aliases)) return yield* idInUse(target)
+        // A cross-domain fold can also disable the trusted registration.
+        if (!current()) return yield* aliasAuthorization("OpenAI subscription login is no longer available")
+        return yield* write
+      }))
+    const bindCodexResponses = Effect.fn("Integration.codexResponses")(function* (
+      input: Parameters<Interface["codexResponses"]>[0],
+    ) {
+      const providerID = ID.make(input.providerID)
+      if (input.aliasOrigin !== undefined) {
+        if (!input.purpose || providerID !== input.integrationID || !input.catalogCurrent)
+          return yield* aliasAuthorization("OpenAI subscription aliases require their current catalog and a supported text request")
+        const id = input.aliasOrigin
+        const selected = yield* readAlias(providerID)
+        if (selected?.id !== id || selected.value.type !== "oauth")
+          return yield* aliasAuthorization("OpenAI subscription login changed before credential selection")
+        const methodID = selected.value.methodID
+        const registration = registeredAliasMethod(methodID)
+        if (!registration) return yield* aliasAuthorization("OpenAI subscription login is not available")
+        const implementation = () => registeredAliasMethod(methodID) === registration ? registration.native : undefined
+        const active = () => readAlias(providerID).pipe(Effect.map((row) => row?.id === id ? row : undefined))
+        return yield* bindSelectedCodex(providerID, active, selected, implementation, registration)
+      }
+      if (yield* namespace.read(Effect.gen(function* () {
+        return (yield* findAlias(providerID)) || (providerID !== input.integrationID && (yield* findAlias(input.integrationID)))
+      })))
+        return yield* aliasAuthorization("OpenAI subscription alias has no bound model definition")
+      return undefined
+    })
+
+    const registeredAliasMethod = (methodID: MethodID) => {
+      if (!CodexResponses.isMethod(methodID)) return
+       return Array.from(state.get().integrations.get(openai)?.aliasOAuth.values() ?? []).find(
+         (registration) => registration.native.method.id === methodID,
+       )
+    }
+
+    const bindSelectedCodex = Effect.fnUntraced(function* (
+      owner: ID,
+      active: () => Effect.Effect<Credential.Info | undefined>,
+      selected: Credential.Info,
+      implementation: (methodID: MethodID) => OAuthImplementation | undefined,
+       aliasRegistration: CodexAliasOAuth,
+    ) {
+      const initial = selected.value
+      const unavailable = aliasAuthorization("Bound Codex Responses credential is unavailable")
+      if (initial.type !== "oauth" || !CodexResponses.isMethod(initial.methodID)) return yield* unavailable
+      const method = implementation(initial.methodID)
+      if (!method) return yield* unavailable
+       const refresh = method.refresh
+       const account = initial.metadata?.accountID
+      if (typeof account !== "string" || account.length === 0)
+        return yield* unavailable
+       const policyAccount = ManagedPolicy.account(initial)
+       const allowed = policyAccount ? aliasRegistration.allowsUse(owner, policyAccount) : Effect.succeed(false)
+       const sameAccount = (value: Credential.OAuth) => {
+           return account === aliasAccount(aliasRegistration, value) &&
+           ManagedPolicy.account(value) === policyAccount
+       }
+       if (!sameAccount(initial)) return yield* unavailable
+       if (!(yield* allowed)) return yield* aliasAuthorization("Using this OpenAI subscription is blocked by policy")
+      const value =
+        Credential.expiring(initial, yield* Clock.currentTimeMillis) && refresh
+          ? yield* credentials
+              .refresh(selected.id, {
+                 binding: { integrationID: owner, methodID: initial.methodID, codexAlias: true },
+                stale: (stored, now) => sameAccount(stored) && Credential.expiring(stored, now),
+                 refresh: (stored) => Effect.gen(function* () {
+                      if (!(yield* allowed) || implementation(initial.methodID) !== method ||
+                        !aliasRegistration.adapter.grant.allowsRefresh(stored.metadata)) return yield* unavailable
+                    return yield* refresh(stored).pipe(
+                      Effect.flatMap((next) =>
+                        sameAccount(next) && next.methodID === initial.methodID
+                          ? Effect.succeed(next)
+                          : Effect.fail(unavailable),
+                      ),
+                    )
+                }),
+              })
+              .pipe(Effect.mapError(() => unavailable))
+          : initial
+      if (!value || !sameAccount(value) || Credential.expiring(value, yield* Clock.currentTimeMillis, 0))
+        return yield* unavailable
+
+      const binding = CodexResponses.bind(
+         value,
+         Effect.gen(function* () {
+            const fence = yield* namespace.dispatchFence
+            const latest = yield* active()
+            if (latest?.id !== selected.id || latest.integrationID !== owner || !Equal.equals(latest.value, value)) return
+            if (!(yield* allowed)) return
+            return yield* Clock.clockWith((clock) => Effect.succeed(() =>
+              fence() && implementation(value.methodID) === method && !Credential.expiring(value, clock.currentTimeMillisUnsafe(), 0),
+            ))
+          }),
+          aliasRegistration.adapter.request,
+       )
+      if (!binding) return yield* unavailable
+      return binding
+    })
+
     const project = (entry: Entry, connections: IntegrationConnection.Info[]): Info =>
       Info.make({
         id: entry.ref.id,
@@ -414,8 +654,72 @@ const layer = Layer.effect(
         }),
       })
 
+    const projectAlias = (integrationID: ID, id: Credential.ID) =>
+      Info.make({
+        id: integrationID,
+        name: integrationID,
+        methods: [],
+        connections: [{ type: "credential", id: Credential.codexAliases.handle(id), label: integrationID, method: "oauth" }],
+      })
+
+    const directory = Effect.fn("Integration.directory")((options?: { readonly catalog: true }) => namespace.read(Effect.gen(function* () {
+      const saved = Map.groupBy(yield* credentials.all(), (credential) => credential.integrationID)
+      const inventory = options?.catalog ? yield* aliasPolicyInventory : undefined
+      const aliases = new Map((inventory ?? (yield* aliasList)).map(({ id, integrationID }) => [integrationID, id]))
+      const usableAliases = new Map<ID, Credential.ID>()
+      for (const row of inventory ?? []) {
+        const account = ManagedPolicy.account({ metadata: { accountID: row.accountID, orgID: row.orgID } })
+        const registration = typeof row.method === "string" ? registeredAliasMethod(MethodID.make(row.method)) : undefined
+        if (account && registration && (yield* registration.allowsUse(row.integrationID, account)))
+          usableAliases.set(row.integrationID, row.id)
+      }
+      const entries = sortedEntries().flatMap((entry) =>
+        aliases.has(entry.ref.id) ? [] : [project(entry, resolveConnections(entry, saved.get(entry.ref.id) ?? []))],
+      )
+      if (aliases.size > 0) {
+        for (const [integrationID, id] of aliases) entries.push(projectAlias(integrationID, id))
+        entries.sort((a, b) => a.name.localeCompare(b.name))
+      }
+      return { entries, aliases, usableAliases }
+    })))
+
     const authorize = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(Effect.mapError((cause) => new AuthorizationError({ cause })))
+
+    const renameCodexAlias = Effect.fn("Integration.renameCodexAlias")(function* (
+      input: Parameters<Interface["renameCodexAlias"]>[0],
+    ) {
+      const invalid = answerError(aliasForm, { providerID: input.to })
+      if (invalid) return yield* aliasAuthorization(invalid)
+      const id = Credential.codexAliases.fromHandle(input.connectionID)
+      if (!id) return yield* aliasAuthorization("Select the current OpenAI subscription login to rename")
+      let checked: { registration: CodexAliasOAuth; methodID: MethodID; account: string } | undefined
+      const renamed = yield* Credential.codexAliases.rename({
+        id,
+        from: input.from,
+        to: input.to,
+        check: (value) => Effect.gen(function* () {
+          const account = ManagedPolicy.account(value)
+          const registration = registeredAliasMethod(value.methodID)
+           if (!registration || !aliasAccount(registration, value) || !account)
+            return yield* aliasAuthorization("OpenAI subscription login is not available")
+          checked = { registration, methodID: value.methodID, account }
+        }),
+        admit: admitAlias(
+          input.to,
+          () => checked !== undefined && registeredAliasMethod(checked.methodID) === checked.registration,
+          Effect.suspend(() => checked
+            ? checked.registration.check(input.to, checked.account, "rename")
+            : Effect.fail(aliasAuthorization("OpenAI subscription login is not available"))),
+        ),
+      }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(Bus.Service, bus),
+        Effect.provideService(EffectFlock.Service, flock),
+        Effect.mapError((cause) => cause instanceof AuthorizationError ? cause : new AuthorizationError({ cause })),
+      )
+      if (!renamed) return yield* aliasAuthorization("The OpenAI subscription login or destination changed")
+    })
 
     const close = (attemptScope: Scope.Closeable) =>
       Scope.close(attemptScope, Exit.void).pipe(Effect.forkIn(scope, { startImmediately: true }), Effect.asVoid)
@@ -435,6 +739,15 @@ const layer = Layer.effect(
       const attempt = yield* SynchronizedRef.modify(ref, (current) => {
         const match = current.get(attemptID)
         if (!match || match.status !== "pending" || match.persisting) return [undefined, current]
+        if ("alias" in match && match.alias && match.time.expires <= now) {
+          const expired: TerminalAttempt = {
+            status: "expired",
+            integrationID: match.integrationID,
+            time: match.time,
+            removeAt: now + terminalRetention,
+          }
+          return [match, new Map(current).set(attemptID, expired)]
+        }
         const next: Pending | TerminalAttempt = Exit.isSuccess(exit)
           ? { ...match, persisting: true }
           : {
@@ -446,6 +759,10 @@ const layer = Layer.effect(
             }
         return [match, new Map(current).set(attemptID, next)]
       })
+      if (attempt && "alias" in attempt && attempt.alias && attempt.time.expires <= now) {
+        yield* close(attempt.scope)
+        return undefined
+      }
       if (attempt && Exit.isFailure(exit)) yield* close(attempt.scope)
       return attempt
     })
@@ -474,11 +791,34 @@ const layer = Layer.effect(
       yield* SynchronizedRef.update(ref, (current) => new Map(current).set(attemptID, terminal))
     })
 
+    const persistAlias = Effect.fnUntraced(function* (
+      attempt: PendingAttempt,
+      alias: AliasAttempt,
+      value: Credential.OAuth,
+    ) {
+      const account = ManagedPolicy.account(value)
+       if (value.methodID !== alias.registration.native.method.id || !aliasAccount(alias.registration, value) || !account)
+        return yield* aliasAuthorization("OpenAI subscription login did not identify an account")
+      yield* Credential.codexAliases.create(
+        { integrationID: alias.target, label: alias.target, value },
+        admitAlias(
+          alias.target,
+          () => state.get().integrations.get(attempt.integrationID)?.aliasOAuth.get(attempt.methodID) === alias.registration,
+          alias.registration.check(alias.target, account, "login"),
+        ),
+      ).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(Bus.Service, bus),
+        Effect.mapError((cause) => cause instanceof AuthorizationError ? cause : new AuthorizationError({ cause })),
+      )
+    })
+
     const settle = Effect.fnUntraced(function* (attemptID: AttemptID, exit: Exit.Exit<Credential.OAuth, unknown>) {
       const attempt = yield* claim(attempts, attemptID, exit)
       if (!attempt || Exit.isFailure(exit)) return
       yield* Effect.gen(function* () {
         const persistence = yield* Effect.suspend(() => {
+          if (attempt.alias) return persistAlias(attempt, attempt.alias, exit.value).pipe(Effect.asVoid)
           const implementation = state
             .get()
             .integrations.get(attempt.integrationID)
@@ -487,7 +827,7 @@ const layer = Layer.effect(
             integrationID: attempt.integrationID,
             label: attempt.label ?? implementation?.label?.(exit.value),
             value: exit.value,
-          })
+          }).pipe(Effect.asVoid)
         }).pipe(Effect.asVoid, Effect.exit)
         // Persisting attempts cannot be cancelled, expired, or claimed again.
         yield* record(attempts, attemptID, attempt, persistence)
@@ -586,15 +926,26 @@ const layer = Layer.effect(
       readonly answer?: Form.Answer
       readonly label?: string
     }) {
-      const method = state.get().integrations.get(input.integrationID)?.implementations.get(input.methodID)
+      yield* requireOrdinaryTarget(input.integrationID)
+      const entry = state.get().integrations.get(input.integrationID)
+      const registration = entry?.aliasOAuth.get(input.methodID)
+      if (isManagedMethod(input.integrationID, input.methodID) && !registration)
+        return yield* aliasAuthorization("OpenAI subscription login is not available")
+      const method = registration?.native ?? entry?.implementations.get(input.methodID)
       if (!method) {
         return yield* Effect.die(new Error(`OAuth method not found: ${input.integrationID}/${input.methodID}`))
       }
       const answer = input.answer ?? {}
-      const invalid = answerError(method.method.form, answer)
-      if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
-      const attemptScope = yield* Scope.fork(scope)
-      const authorization = yield* authorize(method.authorize(answer)).pipe(
+      const invalid = answerError(registration ? aliasForm : method.method.form, answer)
+       if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
+      const target = registration && typeof answer.providerID === "string" ? ID.make(answer.providerID) : undefined
+      if (registration && !target) return yield* aliasAuthorization("Missing Provider ID")
+      if (registration && target) {
+        yield* checkAliasTarget(target)
+         yield* registration.check(target, undefined, "login")
+      }
+       const attemptScope = yield* Scope.fork(scope)
+      const authorization = yield* authorize(method.authorize(registration ? {} : answer)).pipe(
         Scope.provide(attemptScope),
         Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(attemptScope, exit) : Effect.void)),
       )
@@ -609,7 +960,8 @@ const layer = Layer.effect(
           authorization,
           integrationID: input.integrationID,
           methodID: input.methodID,
-          label: input.label,
+           label: input.label,
+          ...(registration && target ? { alias: { target, registration } } : {}),
           scope: attemptScope,
           time,
         }),
@@ -637,6 +989,7 @@ const layer = Layer.effect(
       readonly methodID: MethodID
       readonly label?: string
     }) {
+      yield* requireOrdinaryTarget(input.integrationID)
       const method = state
         .get()
         .integrations.get(input.integrationID)
@@ -701,29 +1054,46 @@ const layer = Layer.effect(
 
     return Service.of({
       transform: state.transform,
+      registerCodexAliasOAuth: (registration) => state.transform((editor) => editor.registerCodexAliasOAuth(registration)),
+      renameCodexAlias,
       reload: state.reload,
       revision: state.revision,
-      get: Effect.fn("Integration.get")(function* (id) {
+      get: Effect.fn("Integration.get")((id) => namespace.read(Effect.gen(function* () {
+        const alias = yield* findAlias(id)
+        if (alias) return projectAlias(id, alias.id)
         const entry = state.get().integrations.get(id)
         if (!entry) return undefined
         return project(entry, resolveConnections(entry, yield* credentials.list(id)))
-      }),
-      list: Effect.fn("Integration.list")(function* () {
-        const saved = Map.groupBy(yield* credentials.all(), (credential) => credential.integrationID)
-        return sortedEntries().map((entry) => project(entry, resolveConnections(entry, saved.get(entry.ref.id) ?? [])))
-      }),
+      }))),
+      list: () => directory().pipe(Effect.map((value) => value.entries)),
+      directory,
+      codexResponses: bindCodexResponses,
       connection: {
-        active: Effect.fn("Integration.connection.active")(function* (id) {
+        active: Effect.fn("Integration.connection.active")((id) => namespace.read(Effect.gen(function* () {
+          const alias = yield* findAlias(id)
+          if (alias) return projectAlias(id, alias.id).connections[0]
           const entry = state.get().integrations.get(id)
           return resolveConnections(entry, yield* credentials.list(id))[0]
-        }),
+        }))),
         resolve: Effect.fn("Integration.connection.resolve")(function* (connection) {
           if (connection.type === "env") {
             const key = process.env[connection.name]
             return key ? Credential.Key.make({ type: "key", key }) : undefined
           }
           const credential = yield* credentials.get(connection.id)
-          if (!credential) return undefined
+          if (!credential) {
+            if (Credential.codexAliases.fromHandle(connection.id) !== undefined)
+              return yield* aliasAuthorization("Codex Responses alias credentials require a bound request")
+            return undefined
+          }
+          if (
+            credential.codexAlias ||
+            (yield* findAlias(credential.integrationID)) ||
+            (credential.integrationID !== "openai" &&
+              credential.value.type === "oauth" &&
+              CodexResponses.isMethod(credential.value.methodID))
+          )
+            return yield* aliasAuthorization("Codex Responses alias credentials require a bound request")
           if (credential.value.type !== "oauth") return credential.value
           const refresh = state
             .get()
@@ -740,6 +1110,7 @@ const layer = Layer.effect(
           )
         }),
         key: Effect.fn("Integration.connection.key")(function* (input) {
+          yield* requireOrdinaryTarget(input.integrationID)
           const method = state
             .get()
             .integrations.get(input.integrationID)
@@ -759,6 +1130,7 @@ const layer = Layer.effect(
           })
         }),
         external: Effect.fn("Integration.connection.external")(function* (input) {
+          yield* requireOrdinaryTarget(input.integrationID)
           const method = state
             .get()
             .integrations.get(input.integrationID)
@@ -784,6 +1156,14 @@ const layer = Layer.effect(
         ),
         remove: Effect.fn("Integration.connection.remove")(function* (credentialID) {
           const credential = yield* credentials.get(credentialID)
+          if (!credential) {
+            const aliasID = Credential.codexAliases.fromHandle(credentialID)
+            if (aliasID !== undefined && !(yield* Credential.exists(credentialID).pipe(Effect.provideService(Database.Service, database))))
+              return yield* removeAlias(aliasID)
+            return yield* credentials.remove(credentialID)
+          }
+          // Alias logout is local-only. No same-name plugin may handle or revoke this grant.
+          if (credential.codexAlias) return yield* removeAlias(credentialID)
           const value = credential?.value
           const revoke =
             credential && value?.type === "oauth"
@@ -842,7 +1222,7 @@ const layer = Layer.effect(
               : attempt.authorization.callback(input.code as string)
           const exit = yield* authorize(callback).pipe(Effect.exit)
           yield* settle(input.attemptID, exit)
-          if (Exit.isFailure(exit)) return yield* exit
+          if (Exit.isFailure(exit)) yield* exit
         }),
         cancel: Effect.fn("Integration.oauth.cancel")((input) =>
           cancel(
@@ -890,5 +1270,5 @@ const answerError = (form: ReadonlyArray<Form.Field> | undefined, answer: Form.A
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Credential.node, Bus.node, AppProcess.node],
+  deps: [Credential.node, Database.node, Bus.node, AppProcess.node, EffectFlock.node, CodexAliasNamespace.node],
 })

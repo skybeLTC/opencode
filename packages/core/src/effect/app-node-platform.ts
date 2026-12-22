@@ -5,6 +5,7 @@ import { Socket } from "effect/socket"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { httpClient } from "@opencode/util/effect/app-node-platform"
 import { ClientTls } from "#client-tls"
+import { CodexResponses } from "../integration/codex-responses.js"
 import { WebSocketConstructor } from "./websocket-constructor.js"
 
 // Bun's fetch ends a request after five quiet minutes, before provider routes' own header and chunk timeouts.
@@ -14,7 +15,12 @@ const withoutBunTimeout = Layer.effect(
     const client = yield* HttpClient.HttpClient
     return HttpClient.transformResponse(
       client,
-      Effect.provideService(FetchHttpClient.RequestInit, { timeout: false } as BunFetchRequestInit),
+      Effect.provideServiceEffect(
+        FetchHttpClient.RequestInit,
+        Effect.map(CodexResponses.NoRedirect, (bound): BunFetchRequestInit =>
+          bound ? { timeout: false, redirect: "error" } : { timeout: false },
+        ),
+      ),
     )
   }),
 )
