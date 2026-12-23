@@ -37,6 +37,12 @@ export class ModelUnavailableError extends Schema.TaggedError<ModelUnavailableEr
 export type Error = ModelNotSelectedError | ModelUnavailableError | ModelResolver.Error
 export type Resolved = ModelResolver.Resolved
 
+export type Request = {
+  readonly kind: SessionRequestKind
+  readonly agent: Agent.ID
+  readonly manualCompaction?: true
+}
+
 export interface Interface {
   readonly select: (
     session: SessionSchema.Info,
@@ -49,7 +55,7 @@ export interface Interface {
   readonly resolve: (
     session: SessionSchema.Info,
     available: () => Effect.Effect<ReadonlyArray<Model.Info>>,
-    request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
+    request: Request,
   ) => Effect.Effect<Resolved, Error>
 }
 
@@ -130,7 +136,9 @@ const layer = Layer.effect(
         )) return yield* new ModelUnavailableError({ providerID: pin.model.providerID, modelID: pin.model.id })
         const purpose = request.kind === "primary"
           ? "session-primary"
-          : request.kind === "generate" ? "session-generate" : undefined
+          : request.kind === "generate"
+            ? "session-generate"
+            : request.kind === "compaction" && request.manualCompaction ? "session-manual-compaction" : undefined
         if (model.providerID === ref.providerID && model.id === ref.id)
           return yield* resolver.resolveModel(selected.info, model.variant, purpose)
         // Same provider only: the model may be hidden from the picker, and its credentials and hooks stay the selection's.

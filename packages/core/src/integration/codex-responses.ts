@@ -9,7 +9,7 @@ import type { Credential } from "../credential.js"
 import type { ManagedAccountPlugin } from "./managed-account-plugin.js"
 
 export const baseURL = "https://chatgpt.com/backend-api/codex"
-export type Purpose = "stateless-text" | "session-primary" | "session-generate"
+export type Purpose = "stateless-text" | "session-primary" | "session-generate" | "session-manual-compaction"
 export const browserMethodID = IntegrationMethodID.make("chatgpt-browser")
 export const headlessMethodID = IntegrationMethodID.make("chatgpt-headless")
 

@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
 import { Message } from "@opencode/ai/effect"
 import { LLMClient, RequestExecutor } from "@opencode/ai/route"
+import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
@@ -10,13 +11,21 @@ import { CodexResponses } from "@opencode/core/integration/codex-responses"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { ModelResolver } from "@opencode/core/model-resolver"
+import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Project } from "@opencode/core/project"
+import { ProjectTable } from "@opencode/core/project/sql"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionRunner } from "@opencode/core/session/runner/index"
+import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
-import { Agent } from "@opencode/schema/agent"
+import { SessionStore } from "@opencode/core/session/store"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
@@ -57,6 +66,7 @@ const session = Session.Info.make({
 })
 
 const services = LayerNode.group([
+  Agent.node,
   Bus.node,
   Database.node,
   Integration.node,
@@ -66,6 +76,10 @@ const services = LayerNode.group([
   PluginHooks.node,
   SessionRunnerModel.node,
   SessionModelRequest.node,
+  SessionRunnerLLM.node,
+  SessionInbox.node,
+  SessionProjector.node,
+  SessionStore.node,
   llmClient,
 ])
 
@@ -132,6 +146,7 @@ function scenario<A, E>(
     const layer = LayerNode.compile(services, {
       replacements: [
         LayerNodePlatform.httpFetch.replace(LayerNodePlatform.fetchLayer(fetch)),
+        Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
         Location.node.replace(
           Layer.succeed(Location.Service, location({ directory: AbsolutePath.make(import.meta.dir) })),
         ),
@@ -142,6 +157,151 @@ function scenario<A, E>(
     )
   })
 }
+
+const manualCompaction = Effect.fnUntraced(function* () {
+  const db = (yield* Database.Service).db
+  const bus = yield* Bus.Service
+  const inbox = yield* SessionInbox.Service
+  const runner = yield* SessionRunner.Service
+  const store = yield* SessionStore.Service
+  const agents = yield* Agent.Service
+  yield* agents.transform((editor) =>
+    editor.update(agentID, (agent) => {
+      agent.mode = "primary"
+    }),
+  )
+  const directory = AbsolutePath.make(import.meta.dir)
+  yield* db
+    .insert(ProjectTable)
+    .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
+    .run()
+  yield* bus.publish(SessionEvent.Created, {
+    sessionID,
+    projectID: Project.ID.global,
+    location: { directory },
+    slug: "fixture-bound-compaction",
+    version: "test",
+  })
+  yield* bus.publish(SessionEvent.ModelSelected, { sessionID, model: modelRef })
+  for (const text of ["First synthetic question", "Latest synthetic question"]) {
+    const id = SessionMessage.ID.create()
+    yield* inbox.admit({ sessionID, id, item: { type: "user", delivery: "steer", payload: { text } } })
+    yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: id })
+  }
+  const inputID = SessionMessage.ID.create()
+  yield* inbox.admit({
+    sessionID, id: inputID, item: { type: "compaction", delivery: "steer", payload: {} },
+  })
+  yield* runner.drain({ sessionID })
+  return (yield* store.messages({ sessionID })).find((message) => message.id === inputID)
+})
+
+describe("manual compaction for a persisted Codex alias", () => {
+  it.effect("summarizes on the same account using bound text Responses, not native compaction", () =>
+    scenario(
+      CodexResponses.headlessMethodID,
+      (_state, sends) =>
+        Effect.gen(function* () {
+          const other = Integration.ID.make("fixture-other-subscription")
+          const otherModel = Model.Ref.make({ providerID: Provider.ID.make(other), id: modelRef.id })
+          yield* Credential.codexAliases.create({
+            integrationID: other,
+            label: other,
+            value: Credential.OAuth.make({
+              type: "oauth",
+              methodID: CodexResponses.headlessMethodID,
+              access: "synthetic-other-compaction-access",
+              refresh: "synthetic-other-compaction-refresh",
+              expires: (yield* Clock.currentTimeMillis) + 60 * 60 * 1000,
+              metadata: { accountID: "other_fixture_account" },
+            }),
+          })
+          const agents = yield* Agent.Service
+          yield* agents.transform((editor) =>
+            editor.update(Agent.ID.make("compaction"), (agent) => {
+              agent.model = otherModel
+            }),
+          )
+          expect(yield* manualCompaction()).toMatchObject({
+            type: "compaction",
+            status: "completed",
+            reason: "manual",
+            summary: "## Objective\n- synthetic summary",
+          })
+          expect(sends).toHaveLength(1)
+          const sent = yield* Effect.fromNullishOr(sends[0])
+          expect(sent.url).toBe(endpoint)
+          expect(sent.headers.get("authorization")).toBe(`Bearer ${refreshedAccess}`)
+          expect(sent.headers.get("chatgpt-account-id")).toBe(account)
+          expect(sent.headers.get("session-id")).toBe(sessionID)
+          const body = yield* Effect.promise(() => sent.clone().json())
+          expect(body).toMatchObject({ model: modelRef.id, stream: true, store: false })
+          expect(JSON.stringify(body)).not.toContain("compaction_trigger")
+          expect(body).not.toHaveProperty("previous_response_id")
+          expect(sent.redirect).toBe("error")
+        }),
+      {
+        respond: () =>
+          new Response(response.replace('"delta":"OK"', '"delta":"## Objective\\n- synthetic summary"'), {
+            headers: { "content-type": "text/event-stream" },
+          }),
+      },
+    ),
+  )
+
+  it.effect("does not resend for a summary that omits the template", () =>
+    scenario(CodexResponses.headlessMethodID, (_state, sends) =>
+      Effect.gen(function* () {
+        expect(yield* manualCompaction()).toMatchObject({
+          status: "failed",
+          error: { type: "compaction.failed", message: "Compaction summary did not match the required template" },
+        })
+        expect(sends).toHaveLength(1)
+      }),
+    ),
+  )
+
+  it.effect("does not try another provider after a bound HTTP failure", () =>
+    scenario(CodexResponses.headlessMethodID, (_state, sends) =>
+      Effect.gen(function* () {
+        expect(yield* manualCompaction()).toMatchObject({ status: "failed", error: { type: "provider.internal" } })
+        expect(sends.map((request) => request.url)).toEqual([endpoint])
+      }),
+      { respond: () => new Response("synthetic unavailable", { status: 503 }) },
+    ),
+  )
+
+  it.effect("rejects a native checkpoint supplied by a compaction hook", () =>
+    scenario(CodexResponses.headlessMethodID, (_state, sends) =>
+      Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "compaction", (event) =>
+          Effect.sync(() => {
+            event.result = { summary: "", native: { messages: [] } }
+          }),
+        )
+        expect(yield* manualCompaction()).toMatchObject({
+          status: "failed",
+          error: { type: "provider.unsupported-operation" },
+        })
+        expect(sends).toHaveLength(0)
+      }),
+    ),
+  )
+
+  it.effect("does not send if a compaction HTTP hook changes the account", () =>
+    scenario(CodexResponses.headlessMethodID, (_state, sends) =>
+      Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "http.request", (event) =>
+          Effect.sync(() => event.request.headers.set("chatgpt-account-id", "other_fixture_account")),
+        )
+        expect(yield* manualCompaction()).toMatchObject({ status: "failed" })
+        expect(sends).toHaveLength(0)
+      }),
+    ),
+  )
+})
 
 describe("Session primary Codex Responses route for a persisted alias", () => {
   for (const methodID of [CodexResponses.browserMethodID, CodexResponses.headlessMethodID]) {

@@ -1522,6 +1522,28 @@ it.effect("a background summary is swapped in for a different model", () =>
   }),
 )
 
+it.effect("manual bound compaction does not adopt another model's background summary", () =>
+  Effect.gen(function* () {
+    requests = []
+    const compaction = yield* SessionCompaction.Service
+    const bus = yield* Bus.Service
+    const session = yield* insertSession(Session.ID.make("ses_precompute_before_bound_compaction"))
+    const history = precomputeHistory()
+    const started = yield* Deferred.make<void>()
+    beforeResponse = Deferred.succeed(started, undefined).pipe(Effect.asVoid)
+    yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+    yield* Deferred.await(started)
+    beforeResponse = Effect.void
+    const inputID = SessionMessage.ID.create()
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: session.id, reason: "manual", inputID })
+    const context = { ...loaded(session, history.due), model: { ...resolved, boundResponses: true as const } }
+    expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(2)
+    expect(JSON.stringify(requests.at(-1)?.messages)).toContain("Second answer")
+    expect(requests.at(-1)?.toolChoice?.type).toBe("none")
+  }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
+)
+
 it.effect("an overflow compaction swaps in the background summary", () =>
   Effect.gen(function* () {
     requests = []

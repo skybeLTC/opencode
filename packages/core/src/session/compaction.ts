@@ -286,7 +286,7 @@ export const layer = Layer.effect(
       buffer: Settings["buffer"],
       native: boolean,
     ) {
-      const agent = native ? undefined : yield* agents.get(Agent.ID.make("compaction"))
+      const agent = native || context.model.boundResponses ? undefined : yield* agents.get(Agent.ID.make("compaction"))
       const model =
         (agent?.model &&
           (yield* models
@@ -308,7 +308,7 @@ export const layer = Layer.effect(
       const settings = state.get()
       const context = trigger.context
 
-      if (context.model.boundResponses) return { status: "skipped" }
+      if (context.model.boundResponses && trigger.reason !== "manual") return { status: "skipped" }
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
       if (
@@ -318,7 +318,7 @@ export const layer = Layer.effect(
         return { status: "skipped" }
       const held = precomputed.get(context.session.id)
       precomputed.delete(context.session.id)
-      const native = context.model.compaction?.type === "native"
+      const native = !context.model.boundResponses && context.model.compaction?.type === "native"
       const model = yield* selectModel(context, settings.buffer, native)
       // The provider just rejected this context, so the estimate ran low; the first attempt already aims below it.
       const budget =
@@ -440,11 +440,13 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<Result | undefined> {
       const context = trigger.context
       const index = heldIndex(held, context)
-      if (native || index < 0 || tailTokens(context, index) > tailLimit(budget)) {
+      if (context.model.boundResponses || native || index < 0 || tailTokens(context, index) > tailLimit(budget)) {
         yield* Effect.logInfo("background compaction discarded", {
           sessionID: context.session.id,
           keepID: held.keepID,
-          reason: native ? "native compaction" : index < 0 ? "history changed" : "tail too long",
+          reason: context.model.boundResponses
+            ? "bound subscription"
+            : native ? "native compaction" : index < 0 ? "history changed" : "tail too long",
         })
         yield* Fiber.interrupt(held.fiber)
         return undefined
@@ -532,20 +534,23 @@ export const layer = Layer.effect(
             context.model.limit,
             size && { ...size, estimated: size.estimated + Token.estimate(prompt) },
           )
-          const reply = yield* stream(context, prompted, prepared.options, background)
+          let reply = yield* stream(context, prompted, prepared.options, background)
           if (filled(reply.text)) return reply
 
-          const nudged = fitOutput(
-            { ...prompted, messages: [...prompted.messages, Message.user(NUDGE)] },
-            context.model.limit,
-            size && { ...size, estimated: size.estimated + Token.estimate(prompt) + Token.estimate(NUDGE) },
-          )
-          const retry = yield* stream(context, nudged, prepared.options, background)
-          if (filled(retry.text)) return retry
+          // The bound request may be sent only once.
+          if (!context.model.boundResponses) {
+            const nudged = fitOutput(
+              { ...prompted, messages: [...prompted.messages, Message.user(NUDGE)] },
+              context.model.limit,
+              size && { ...size, estimated: size.estimated + Token.estimate(prompt) + Token.estimate(NUDGE) },
+            )
+            reply = yield* stream(context, nudged, prepared.options, background)
+            if (filled(reply.text)) return reply
+          }
           return yield* Effect.fail<Failure>({
             error: {
               type: "compaction.failed",
-              message: retry.text.trim()
+              message: reply.text.trim()
                 ? "Compaction summary did not match the required template"
                 : "Compaction produced no summary",
             },
@@ -663,7 +668,14 @@ export const layer = Layer.effect(
       background?: Background,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
-      if (prepared.event.result) return yield* fromHook(context, prepared.event.result, background)
+      if (prepared.event.result) {
+        if (context.model.boundResponses && prepared.event.result.native !== undefined) {
+          return yield* Effect.fail<Failure>({
+            error: { type: "provider.unsupported-operation", message: "Subscription compaction requires a text summary" },
+          })
+        }
+        return yield* fromHook(context, prepared.event.result, background)
+      }
 
       const policy = yield* SessionRunnerRetry.policy(context.session.id)
       let rejections = 0
@@ -704,6 +716,7 @@ export const layer = Layer.effect(
         const cause = attempt.failure
         if (!(cause instanceof AIError)) return yield* Effect.fail(cause)
         const error = toSessionError(cause)
+        if (context.model.boundResponses) return yield* Effect.fail<Failure>({ error })
         const tooLarge = cause.reason._tag === "InvalidRequest" && cause.reason.classification === "payload-too-large"
 
         if (tooLarge && (request === prepared.request || request === shrink.history)) {
@@ -894,6 +907,7 @@ export const layer = Layer.effect(
         agent: context.agent.id,
         model: context.model,
         tools: context.tools,
+        toolChoice: context.model.boundResponses ? "none" : undefined,
         system: base.system,
         messages: base.messages,
         webSocket,
