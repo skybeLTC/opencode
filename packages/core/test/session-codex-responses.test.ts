@@ -1,10 +1,11 @@
 import { describe, expect } from "bun:test"
-import { Message } from "@opencode/ai/effect"
+import { AIError, isContextOverflowFailure, Message } from "@opencode/ai/effect"
 import { LLMClient, RequestExecutor } from "@opencode/ai/route"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
+import { V1Migration } from "@opencode/core/database/v1-migration"
 import { llmClient } from "@opencode/core/effect/app-node-platform"
 import { Integration } from "@opencode/core/integration"
 import { CodexResponses } from "@opencode/core/integration/codex-responses"
@@ -17,8 +18,11 @@ import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
+import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionContext } from "@opencode/core/session/context"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionProjector } from "@opencode/core/session/projector"
@@ -26,19 +30,24 @@ import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionStore } from "@opencode/core/session/store"
+import { Tool } from "@opencode/core/tool"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { Clock, DateTime, Effect, Exit, Layer, type Scope, Stream } from "effect"
+import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
+import { sql } from "drizzle-orm"
+import { Clock, DateTime, Effect, Exit, Layer, Schema, type Scope, Stream } from "effect"
 import { codexTextModel, registerAliasOAuth } from "./fixture/codex-alias"
 import { location } from "./fixture/location"
+import { createLegacyTables } from "./fixture/v1-session-tables"
 import { it } from "./lib/effect"
 
 const integrationID = Integration.ID.make("fixture-session-subscription")
 const providerID = Provider.ID.make(integrationID)
 const modelRef = Model.Ref.make({ providerID, id: Model.ID.make("gpt-6-session-test") })
-const catalog = [codexTextModel(modelRef.id)]
+const catalog = [{ ...codexTextModel(modelRef.id), limit: { context: 200_000, output: 32_000 } }]
 const sessionID = Session.ID.make("ses_codex_responses_primary")
 const agentID = Agent.ID.make("build")
 const access = "synthetic-session-codex-access"
@@ -69,7 +78,10 @@ const services = LayerNode.group([
   Agent.node,
   Bus.node,
   Database.node,
+  Global.node,
+  FSUtil.node,
   Integration.node,
+  Project.node,
   Provider.node,
   Model.node,
   ModelResolver.node,
@@ -78,8 +90,11 @@ const services = LayerNode.group([
   SessionModelRequest.node,
   SessionRunnerLLM.node,
   SessionInbox.node,
+  SessionCompaction.node,
+  SessionContext.node,
   SessionProjector.node,
   SessionStore.node,
+  Tool.node,
   llmClient,
 ])
 
@@ -158,12 +173,10 @@ function scenario<A, E>(
   })
 }
 
-const manualCompaction = Effect.fnUntraced(function* () {
+const prepareSession = Effect.fnUntraced(function* (origin: "fresh" | "migrated") {
   const db = (yield* Database.Service).db
   const bus = yield* Bus.Service
   const inbox = yield* SessionInbox.Service
-  const runner = yield* SessionRunner.Service
-  const store = yield* SessionStore.Service
   const agents = yield* Agent.Service
   yield* agents.transform((editor) =>
     editor.update(agentID, (agent) => {
@@ -175,19 +188,44 @@ const manualCompaction = Effect.fnUntraced(function* () {
     .insert(ProjectTable)
     .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
     .run()
-  yield* bus.publish(SessionEvent.Created, {
-    sessionID,
-    projectID: Project.ID.global,
-    location: { directory },
-    slug: "fixture-bound-compaction",
-    version: "test",
-  })
-  yield* bus.publish(SessionEvent.ModelSelected, { sessionID, model: modelRef })
-  for (const text of ["First synthetic question", "Latest synthetic question"]) {
-    const id = SessionMessage.ID.create()
-    yield* inbox.admit({ sessionID, id, item: { type: "user", delivery: "steer", payload: { text } } })
-    yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: id })
+  const prompts = ["First synthetic question", "Latest synthetic question"]
+  if (origin === "migrated") {
+    yield* createLegacyTables(db)
+    yield* db.run(sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+      VALUES (${sessionID}, ${Project.ID.global}, 'fixture-bound-compaction', ${directory}, 'Migrated fixture', '1', 1, 2)`)
+    for (const [index, text] of prompts.entries()) {
+      const id = SessionMessage.ID.create()
+      const time = 10 + index
+      const message = JSON.stringify({ role: "user", time: { created: time }, agent: "build",
+        model: { providerID: "legacy-provider", modelID: "legacy-model" } })
+      const part = JSON.stringify({ type: "text", text })
+      yield* db.run(sql`INSERT INTO message VALUES (${id}, ${sessionID}, ${time}, ${time}, ${message})`)
+      yield* db.run(sql`INSERT INTO part VALUES (${"prt_migrated_" + index}, ${id}, ${sessionID}, ${time}, ${time}, ${part})`)
+    }
+    expect(yield* V1Migration.run()).toEqual({ status: "completed" })
   }
+  if (origin === "fresh") {
+    yield* bus.publish(SessionEvent.Created, {
+      sessionID,
+      projectID: Project.ID.global,
+      location: { directory },
+      slug: "fixture-bound-compaction",
+      version: "test",
+    })
+    for (const text of prompts) {
+      const id = SessionMessage.ID.create()
+      yield* inbox.admit({ sessionID, id, item: { type: "user", delivery: "steer", payload: { text } } })
+      yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: id })
+    }
+  }
+  yield* bus.publish(SessionEvent.ModelSelected, { sessionID, model: modelRef })
+})
+
+const manualCompaction = Effect.fnUntraced(function* (origin: "fresh" | "migrated" = "fresh") {
+  yield* prepareSession(origin)
+  const inbox = yield* SessionInbox.Service
+  const runner = yield* SessionRunner.Service
+  const store = yield* SessionStore.Service
   const inputID = SessionMessage.ID.create()
   yield* inbox.admit({
     sessionID, id: inputID, item: { type: "compaction", delivery: "steer", payload: {} },
@@ -197,32 +235,50 @@ const manualCompaction = Effect.fnUntraced(function* () {
 })
 
 describe("manual compaction for a persisted Codex alias", () => {
-  it.effect("summarizes on the same account using bound text Responses, not native compaction", () =>
+  for (const origin of ["fresh", "migrated"] as const) it.effect(`${origin}: summarizes on the same account using bound text Responses, not native compaction`, () =>
     scenario(
       CodexResponses.headlessMethodID,
       (_state, sends) =>
         Effect.gen(function* () {
-          const other = Integration.ID.make("fixture-other-subscription")
-          const otherModel = Model.Ref.make({ providerID: Provider.ID.make(other), id: modelRef.id })
-          yield* Credential.codexAliases.create({
-            integrationID: other,
-            label: other,
-            value: Credential.OAuth.make({
-              type: "oauth",
-              methodID: CodexResponses.headlessMethodID,
-              access: "synthetic-other-compaction-access",
-              refresh: "synthetic-other-compaction-refresh",
-              expires: (yield* Clock.currentTimeMillis) + 60 * 60 * 1000,
-              metadata: { accountID: "other_fixture_account" },
+          const otherModel = Model.Ref.make({ providerID: Provider.ID.make("fixture-ordinary-summary"), id: modelRef.id })
+          const providers = yield* Provider.Service
+          const models = yield* Model.Service
+          const resolver = yield* ModelResolver.Service
+          yield* providers.transform((editor) =>
+            editor.update(otherModel.providerID, (provider) => {
+              provider.activation = "enabled"
+              provider.settings = { baseURL: "http://127.0.0.1:1" }
             }),
-          })
+          )
+          yield* models.transform((editor) =>
+            editor.update(otherModel.providerID, otherModel.id, (model) => {
+              model.package = "@opencode/ai/providers/openai/responses"
+            }),
+          )
+          const alternate = yield* resolver.resolve(otherModel).pipe(Effect.flatMap(Effect.fromNullishOr))
+          expect(alternate.boundResponses).toBeUndefined()
           const agents = yield* Agent.Service
           yield* agents.transform((editor) =>
             editor.update(Agent.ID.make("compaction"), (agent) => {
               agent.model = otherModel
             }),
           )
-          expect(yield* manualCompaction()).toMatchObject({
+          const tools = yield* Tool.Service
+          yield* tools.transform((editor) =>
+            editor.add({
+              name: "fixture_compaction_tool",
+              description: "Synthetic tool which must not be called during compaction",
+              input: Schema.Struct({}),
+              execute: () => Effect.die("Unexpected compaction tool call"),
+            }),
+          )
+          const hooks = yield* PluginHooks.Service
+          yield* hooks.register("session", "compaction", (event) =>
+            Effect.sync(() => {
+              event.options.allowedTools = { mode: "required", toolNames: Object.keys(event.tools ?? {}) }
+            }),
+          )
+          expect(yield* manualCompaction(origin)).toMatchObject({
             type: "compaction",
             status: "completed",
             reason: "manual",
@@ -235,7 +291,14 @@ describe("manual compaction for a persisted Codex alias", () => {
           expect(sent.headers.get("chatgpt-account-id")).toBe(account)
           expect(sent.headers.get("session-id")).toBe(sessionID)
           const body = yield* Effect.promise(() => sent.clone().json())
-          expect(body).toMatchObject({ model: modelRef.id, stream: true, store: false })
+          expect(body).toMatchObject({
+            model: modelRef.id,
+            stream: true,
+            store: false,
+            tools: expect.arrayContaining([expect.anything()]),
+            tool_choice: "none",
+          })
+          expect(JSON.stringify(body)).toContain("First synthetic question")
           expect(JSON.stringify(body)).not.toContain("compaction_trigger")
           expect(body).not.toHaveProperty("previous_response_id")
           expect(sent.redirect).toBe("error")
@@ -302,6 +365,48 @@ describe("manual compaction for a persisted Codex alias", () => {
     ),
   )
 })
+
+for (const origin of ["fresh", "migrated"] as const) {
+  it.effect(`${origin}: bound threshold compaction is currently skipped`, () =>
+    scenario(CodexResponses.headlessMethodID, (_state, sends) =>
+      Effect.gen(function* () {
+        yield* prepareSession(origin)
+        const context = yield* SessionContext.Service
+        const compaction = yield* SessionCompaction.Service
+        const { db } = yield* Database.Service
+        const bus = yield* Bus.Service
+        const selected = yield* context.select(sessionID)
+        yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
+        const loaded = yield* context.load(selected)
+        expect(loaded.model.boundResponses).toBe(true)
+        expect(loaded.model.model.route.compact).toBeUndefined()
+        const estimate = { measured: 250_000, estimated: 0 }
+        expect(yield* compaction.compact({ reason: "auto", context: loaded, estimate })).toEqual({ status: "skipped" })
+        expect(sends).toHaveLength(0)
+      }),
+    ),
+  )
+
+  it.effect(`${origin}: a bound primary HTTP overflow does not trigger an alternate send`, () =>
+    scenario(CodexResponses.headlessMethodID, (_state, sends) =>
+      Effect.gen(function* () {
+        yield* prepareSession(origin)
+        const inbox = yield* SessionInbox.Service
+        const runner = yield* SessionRunner.Service
+        const store = yield* SessionStore.Service
+        yield* inbox.admit({ sessionID, id: SessionMessage.ID.create(), item: {
+          type: "user", delivery: "steer", payload: { text: "Synthetic primary request" },
+        } })
+        const failure = yield* runner.drain({ sessionID }).pipe(Effect.flip)
+        expect(failure).toBeInstanceOf(AIError)
+        expect(isContextOverflowFailure(failure)).toBe(false)
+        expect(sends.map((request) => request.url)).toEqual([endpoint])
+        expect((yield* store.messages({ sessionID })).some((message) => message.type === "compaction")).toBe(false)
+      }),
+      { respond: () => Response.json({ error: { code: "context_length_exceeded", type: "invalid_request_error" } }, { status: 400 }) },
+    ),
+  )
+}
 
 describe("Session primary Codex Responses route for a persisted alias", () => {
   for (const methodID of [CodexResponses.browserMethodID, CodexResponses.headlessMethodID]) {

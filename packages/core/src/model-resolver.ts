@@ -517,6 +517,7 @@ const loadBoundResponses = Effect.fnUntraced(function* (
   model: RuntimeInfo,
   bind: CodexResponses.Binding,
   dependencies: Dependencies,
+  purpose: CodexResponses.Purpose | undefined,
 ) {
    const baseURL = model.settings?.baseURL ?? bind.baseURL
   const unsupported = () =>
@@ -562,7 +563,16 @@ const loadBoundResponses = Effect.fnUntraced(function* (
       )
     // Lower with the native protocol, then bind the exact encoded bytes before middleware sees them.
     const { max_output_tokens, ...body } = input.body
-    return http.prepare({ ...input, body: { ...body, store: false, stream: true } }).pipe(
+    return http.prepare({
+      ...input,
+      body: {
+        ...body,
+        store: false,
+        stream: true,
+        // Provider options can override the canonical tool choice during lowering.
+        ...(purpose === "session-manual-compaction" && body.tool_choice !== undefined ? { tool_choice: "none" } : {}),
+      },
+    }).pipe(
       Effect.map((prepared) => ({
         ...prepared,
          middleware: RequestExecutor.composeMiddleware(prepared.middleware, bind.bind(prepared.request)),
@@ -643,7 +653,7 @@ export const layer = Layer.effect(
     ) {
       const { provider, credential, runtimeInfo, guard } = yield* prepare(selected, variant, purpose)
       const model = yield* (guard
-        ? loadBoundResponses(runtimeInfo, guard, dependencies)
+        ? loadBoundResponses(runtimeInfo, guard, dependencies, purpose)
         : fromCatalogModel(runtimeInfo, credential, dependencies))
       const runtime =
         !guard &&

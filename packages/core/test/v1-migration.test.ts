@@ -20,6 +20,7 @@ import { eq, sql } from "drizzle-orm"
 import type { SqlClient } from "effect/sql/SqlClient"
 import { tmpdir } from "./fixture/tmpdir"
 import { initRepo } from "./fixture/git"
+import { createLegacyTables } from "./fixture/v1-session-tables"
 import fs from "fs/promises"
 import path from "path"
 
@@ -829,61 +830,6 @@ describe("V1Migration.transformSession", () => {
 })
 
 describe("V1Migration database workflow", () => {
-  const createLegacyTables = Effect.fnUntraced(function* (db: Effect.Success<typeof makeDb>) {
-    yield* db.run(sql`
-      CREATE TABLE session (
-        id text PRIMARY KEY,
-        project_id text NOT NULL,
-        workspace_id text,
-        parent_id text,
-        slug text NOT NULL,
-        directory text NOT NULL,
-        path text,
-        title text NOT NULL,
-        version text NOT NULL,
-        share_url text,
-        summary_additions integer,
-        summary_deletions integer,
-        summary_files integer,
-        summary_diffs text,
-        metadata text,
-        cost real DEFAULT 0 NOT NULL,
-        tokens_input integer DEFAULT 0 NOT NULL,
-        tokens_output integer DEFAULT 0 NOT NULL,
-        tokens_reasoning integer DEFAULT 0 NOT NULL,
-        tokens_cache_read integer DEFAULT 0 NOT NULL,
-        tokens_cache_write integer DEFAULT 0 NOT NULL,
-        revert text,
-        permission text,
-        agent text,
-        model text,
-        time_created integer NOT NULL,
-        time_updated integer NOT NULL,
-        time_compacting integer,
-        time_archived integer
-      )
-    `)
-    yield* db.run(sql`
-      CREATE TABLE message (
-        id text PRIMARY KEY,
-        session_id text NOT NULL,
-        time_created integer NOT NULL,
-        time_updated integer NOT NULL,
-        data text NOT NULL
-      )
-    `)
-    yield* db.run(sql`
-      CREATE TABLE part (
-        id text PRIMARY KEY,
-        message_id text NOT NULL,
-        session_id text NOT NULL,
-        time_created integer NOT NULL,
-        time_updated integer NOT NULL,
-        data text NOT NULL
-      )
-    `)
-  })
-
   const database = <A, E>(
     effect: Effect.Effect<A, E, Database.Service | Global.Service | Scope.Scope | Project.Service | FSUtil.Service>,
   ) =>
