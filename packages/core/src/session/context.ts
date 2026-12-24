@@ -65,8 +65,8 @@ export interface Loaded {
 export interface Interface {
   /** Selects the Session, agent, instructions, and tools used by subsequent work. */
   readonly select: (sessionID: SessionSchema.ID) => Effect.Effect<Selection, AgentNotFoundError>
-  /** Resolves the model and active history for that selection. */
-  readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
+  /** Resolves the model and active history, or loads history for an already-validated bound call. */
+  readonly load: (selection: Selection, bound?: SessionRunnerModel.Resolved) => Effect.Effect<Loaded, SessionRunnerModel.Error>
   readonly resolveModel: (
     session: SessionSchema.Info,
     request: SessionRunnerModel.Request,
@@ -230,8 +230,8 @@ const layer = Layer.effect(
       }
     })
 
-    const load = Effect.fn("SessionContext.load")(function* (selection: Selection) {
-      const model = yield* resolveModel(selection.session, { kind: "primary", agent: selection.agent.id })
+    const load = Effect.fn("SessionContext.load")(function* (selection: Selection, bound?: SessionRunnerModel.Resolved) {
+      const model = bound ?? (yield* resolveModel(selection.session, { kind: "primary", agent: selection.agent.id }))
       const history = yield* SessionHistory.entriesForRunner(
         db,
         selection.session.id,

@@ -562,7 +562,7 @@ const layer = Layer.effect(
         if (!registration) return yield* aliasAuthorization("OpenAI subscription login is not available")
         const implementation = () => registeredAliasMethod(methodID) === registration ? registration.native : undefined
         const active = () => readAlias(providerID).pipe(Effect.map((row) => row?.id === id ? row : undefined))
-        return yield* bindSelectedCodex(providerID, active, selected, implementation, registration)
+        return yield* bindSelectedCodex(providerID, active, selected, implementation, registration, input.purpose)
       }
       if (yield* namespace.read(Effect.gen(function* () {
         return (yield* findAlias(providerID)) || (providerID !== input.integrationID && (yield* findAlias(input.integrationID)))
@@ -584,6 +584,7 @@ const layer = Layer.effect(
       selected: Credential.Info,
       implementation: (methodID: MethodID) => OAuthImplementation | undefined,
        aliasRegistration: CodexAliasOAuth,
+      purpose: CodexResponses.Purpose,
     ) {
       const initial = selected.value
       const unavailable = aliasAuthorization("Bound Codex Responses credential is unavailable")
@@ -637,6 +638,7 @@ const layer = Layer.effect(
             ))
           }),
           aliasRegistration.adapter.request,
+          purpose === "session-primary",
        )
       if (!binding) return yield* unavailable
       return binding

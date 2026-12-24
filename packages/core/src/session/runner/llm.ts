@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
+import { Cause, Effect, Equal, Exit, FiberMap, Layer } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -208,7 +208,14 @@ const layer = Layer.effect(
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
-                  return { _tag: "Ready" as const, context: yield* context.load(selected) }
+                  const loaded = yield* context.load(selected)
+                  const latest = loaded.messages.at(-1)
+                  return {
+                    _tag: "Ready" as const,
+                    context: loaded,
+                    freshTextInput:
+                      promoted === 1 && at._tag !== "Continue" && latest?.type === "user" && !latest.files?.length,
+                  }
                 }),
               )
               if (ready) return ready
@@ -220,7 +227,7 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
-        const continuing = yield* runStep(next.context, step, input.interruption)
+        const continuing = yield* runStep(next.context, step, input.interruption, next.freshTextInput)
         step++
         at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
         entering = false
@@ -236,11 +243,27 @@ const layer = Layer.effect(
       return selected
     })
 
+    const afterBoundCompaction = Effect.fnUntraced(function* (previous: SessionContext.Loaded) {
+      const selected = yield* prepareContext(previous.session.id)
+      if (
+        !Equal.equals(selected.session.model, previous.session.model) ||
+        selected.agent.id !== previous.agent.id ||
+        (!selected.session.model && !Equal.equals(selected.agent.info.model, previous.agent.info.model)) ||
+        !previous.model.boundPrimary ||
+        !(yield* previous.model.boundPrimary.catalogCurrent)
+      )
+        return yield* new StepFailedError({
+          error: { type: "provider.unsupported-operation", message: "The model selection changed during bound compaction" },
+        })
+      return yield* context.load(selected, previous.model.boundPrimary.rebuild())
+    })
+
     /** Owns logical Step policy; each attempt owns its streaming, tools, and durable settlement. */
     const runStep = Effect.fn("SessionRunner.runStep")(function* (
       first: SessionContext.Loaded,
       step: number,
       interruption: DrainInput["interruption"],
+      freshTextInput: boolean,
     ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
@@ -248,17 +271,25 @@ const layer = Layer.effect(
       let initial: SessionContext.Loaded | undefined = first
       let recoverOverflow = true
       let recoverContinuation = true
+      let boundCompacted = false
+      let firstAttempt = true
       let retryAttempt: number | undefined
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input.
-        const loaded = initial ?? (yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load)))
+        const loaded: SessionContext.Loaded = initial ?? (yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load)))
         initial = undefined
         const estimate = SessionCompaction.estimatePrompt(loaded)
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate })
-        if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
-        if (compacted.status === "completed") {
-          assistantMessageID = SessionMessage.ID.create()
-          continue
+        if (!boundCompacted) {
+          const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate })
+          if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
+          if (compacted.status === "completed") {
+            assistantMessageID = SessionMessage.ID.create()
+            if (loaded.model.boundPrimary) {
+              boundCompacted = true
+              initial = yield* afterBoundCompaction(loaded)
+            }
+            continue
+          }
         }
         yield* compaction.precompute(Effect.succeed(loaded), estimate)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
@@ -301,6 +332,8 @@ const layer = Layer.effect(
           CodeModeAgents.sessionMarker(loaded.session.id, loaded.session.metadata)?.structured === true
             ? CodeModeAgents.OUTPUT_TOOL
             : undefined
+        const recoverBoundOverflow = firstAttempt && freshTextInput && !boundCompacted
+        firstAttempt = false
         const outcome = yield* steps
           .attempt({
             isLocationClosed: lifecycle.isClosed,
@@ -329,6 +362,7 @@ const layer = Layer.effect(
                     retry: proposed,
                   }),
             recoverContinuation: !loaded.model.boundResponses && recoverContinuation,
+            recoverBoundOverflow,
             recoverOverflow: Effect.suspend(() =>
               !loaded.model.boundResponses && recoverOverflow
                 ? compaction
@@ -391,6 +425,15 @@ const layer = Layer.effect(
           Compacted: Effect.fnUntraced(function* () {
             recoverOverflow = false
             assistantMessageID = SessionMessage.ID.create()
+          }),
+          BoundOverflow: Effect.fnUntraced(function* (outcome) {
+            // The rejected primary's scope has closed. Neither follow-up reruns account selection.
+            const result = yield* compaction.compact({ reason: "overflow", context: loaded, estimate })
+            if (result.status === "skipped") return yield* outcome.failure
+            if (result.status === "failed") return yield* new StepFailedError({ error: result.error })
+            boundCompacted = true
+            assistantMessageID = SessionMessage.ID.create()
+            initial = yield* afterBoundCompaction(loaded)
           }),
           RecoverFull: Effect.fnUntraced(function* () {
             recoverContinuation = false

@@ -142,6 +142,13 @@ export interface Resolved {
   readonly transport?: Provider.Transport
   /** A guarded Codex alias is one stateless attempt and never exposes raw provider diagnostics. */
   readonly boundResponses?: true
+  /** Automatic text compaction uses the exact model and credential selected for this primary call. */
+  readonly boundPrimary?: {
+    readonly summary: () => LanguageModel
+    readonly catalogCurrent: Effect.Effect<boolean>
+    readonly overflowed: () => boolean
+    readonly rebuild: () => Resolved
+  }
   /** Milliseconds without streamed data before a WebSocket exchange fails; `false` disables the limit. */
   readonly chunkTimeout?: number | false
 }
@@ -515,11 +522,10 @@ export const hasPackage = (model: Info) => Boolean(model.package)
 
 const loadBoundResponses = Effect.fnUntraced(function* (
   model: RuntimeInfo,
-  bind: CodexResponses.Binding,
+  binding: CodexResponses.Binding,
   dependencies: Dependencies,
-  purpose: CodexResponses.Purpose | undefined,
 ) {
-   const baseURL = model.settings?.baseURL ?? bind.baseURL
+  const baseURL = model.settings?.baseURL ?? binding.baseURL
   const unsupported = () =>
     new ModelConfigurationError({
       providerID: model.providerID,
@@ -529,8 +535,8 @@ const loadBoundResponses = Effect.fnUntraced(function* (
         "Codex aliases require native OpenAI Responses HTTP at the Codex endpoint; alternate auth, body overlays and native compaction are not supported",
     })
   if (
-     !bind.acceptsPackage(model.package) ||
-     (baseURL !== bind.baseURL && baseURL !== `${bind.baseURL}/`) ||
+    !binding.acceptsPackage(model.package) ||
+    (baseURL !== binding.baseURL && baseURL !== `${binding.baseURL}/`) ||
     model.settings?.transport === "websocket" ||
     model.settings?.compaction?.type === "native" ||
     model.settings?.contextManagement !== undefined ||
@@ -548,44 +554,67 @@ const loadBoundResponses = Effect.fnUntraced(function* (
   if (runtime.route.id !== OpenAIResponses.route.id || runtime.route.protocol !== OpenAIResponses.route.protocol)
     return yield* unsupported()
   const http = OpenAIResponses.httpTransport
-  const prepare: typeof http.prepare = (input) => {
-    if (
-      input.webSocket ||
-      input.request.fetch ||
-      input.request.http?.tls ||
-      input.request.http?.body !== undefined ||
-      input.body.context_management !== undefined
-    )
-      return Effect.fail(
-        new AIError({
-          reason: new InvalidRequestError({ message: "Codex aliases require bound HTTP without server-side continuation" }),
-        }),
+  const variant = runtime.options?.providerOptions
+  return (kind: "original" | "manual-summary" | "auto-summary" | "rebuilt-primary") => {
+    const followup = kind === "auto-summary" || kind === "rebuilt-primary"
+    const summary = kind === "manual-summary" || kind === "auto-summary"
+    const attempt = followup ? binding.newAttempt(kind === "rebuilt-primary") : binding
+    let atSelectedVariant = false
+    const prepare: typeof http.prepare = (input) => {
+      if (
+        input.webSocket ||
+        input.request.fetch ||
+        input.request.http?.tls ||
+        input.request.http?.body !== undefined ||
+        input.body.context_management !== undefined
       )
-    // Lower with the native protocol, then bind the exact encoded bytes before middleware sees them.
-    const { max_output_tokens, ...body } = input.body
-    return http.prepare({
-      ...input,
-      body: {
-        ...body,
-        store: false,
-        stream: true,
-        // Provider options can override the canonical tool choice during lowering.
-        ...(purpose === "session-manual-compaction" && body.tool_choice !== undefined ? { tool_choice: "none" } : {}),
-      },
-    }).pipe(
-      Effect.map((prepared) => ({
-        ...prepared,
-         middleware: RequestExecutor.composeMiddleware(prepared.middleware, bind.bind(prepared.request)),
-      })),
-    )
+        return Effect.fail(
+          new AIError({
+            reason: new InvalidRequestError({ message: "Codex aliases require bound HTTP without server-side continuation" }),
+          }),
+        )
+      // Session hooks and history can change the variant after model resolution. Do not start
+      // automatic recovery for a different effective variant or send a follow-up that changes it.
+      atSelectedVariant =
+        input.body.reasoning?.effort === variant?.reasoningEffort &&
+        input.body.reasoning?.summary === variant?.reasoningSummary &&
+        input.body.reasoning?.mode === variant?.reasoningMode &&
+        input.body.reasoning?.context === variant?.reasoningContext &&
+        input.body.text?.verbosity === variant?.textVerbosity &&
+        input.body.service_tier === variant?.serviceTier
+      if (followup && !atSelectedVariant)
+        return Effect.fail(new AIError({
+          reason: new InvalidRequestError({ message: "Bound automatic compaction cannot change the selected wire variant" }),
+        }))
+      // Lower with the native protocol, then bind the exact encoded bytes before middleware sees them.
+      const { max_output_tokens, ...body } = input.body
+      return http.prepare({
+        ...input,
+        body: {
+          ...body,
+          store: false,
+          stream: true,
+          // Provider options can override the canonical tool choice during lowering.
+          ...(summary && (body.tool_choice !== undefined || body.tools?.length) ? { tool_choice: "none" } : {}),
+        },
+      }).pipe(
+        Effect.map((prepared) => ({
+          ...prepared,
+          middleware: RequestExecutor.composeMiddleware(prepared.middleware, attempt.bind(prepared.request)),
+        })),
+      )
+    }
+    return {
+      overflowed: () => atSelectedVariant && attempt.overflowed(),
+      model: LanguageModel.update(runtime, {
+        route: runtime.route.with({
+          compact: undefined,
+          auth: Auth.none,
+          transport: { ...http, prepare },
+        }),
+      }),
+    }
   }
-  return LanguageModel.update(runtime, {
-    route: runtime.route.with({
-      compact: undefined,
-      auth: Auth.none,
-      transport: { ...http, prepare },
-    }),
-  })
 })
 
 /** Resolves catalog selections into runtime models for the current Location. */
@@ -652,9 +681,9 @@ export const layer = Layer.effect(
       purpose?: CodexResponses.Purpose,
     ) {
       const { provider, credential, runtimeInfo, guard } = yield* prepare(selected, variant, purpose)
-      const model = yield* (guard
-        ? loadBoundResponses(runtimeInfo, guard, dependencies, purpose)
-        : fromCatalogModel(runtimeInfo, credential, dependencies))
+      const bound = guard ? yield* loadBoundResponses(runtimeInfo, guard, dependencies) : undefined
+      const attempt = bound?.(purpose === "session-manual-compaction" ? "manual-summary" : "original")
+      const model = attempt?.model ?? (yield* fromCatalogModel(runtimeInfo, credential, dependencies))
       const runtime =
         !guard &&
         provider?.activation === "enabled" &&
@@ -663,7 +692,7 @@ export const layer = Layer.effect(
         usesAPIKeyAuth(runtimeInfo.package)
           ? LanguageModel.update(model, { route: model.route.with({ auth: Auth.none }) })
           : model
-      return {
+      const resolved: Resolved = {
         model: runtime,
         ref: Ref.make({
           id: selected.id,
@@ -680,6 +709,27 @@ export const layer = Layer.effect(
         ...(guard ? { boundResponses: true as const } : {}),
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
       }
+      if (!bound || !attempt || purpose !== "session-primary") return resolved
+      const catalogCurrent = Effect.gen(function* () {
+        const current = yield* models.get(selected.providerID, selected.id)
+        const currentProvider = yield* providers.get(selected.providerID)
+        return current !== undefined &&
+          currentProvider !== undefined &&
+          isDeepStrictEqual(current, selected) &&
+          isDeepStrictEqual(currentProvider, provider) &&
+          models.catalogProvider(current)?.provider === currentProvider
+      })
+      const primary = (call: typeof attempt): Resolved => ({
+        ...resolved,
+        model: call.model,
+        boundPrimary: {
+          summary: () => bound("auto-summary").model,
+          catalogCurrent,
+          overflowed: call.overflowed,
+          rebuild: () => primary(bound("rebuilt-primary")),
+        },
+      })
+      return primary(attempt)
     })
     const loadMedia = Effect.fnUntraced(function* <Runtime>(
       ref: Ref,

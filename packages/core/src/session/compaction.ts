@@ -18,7 +18,7 @@ import type { StreamOptions } from "@opencode/ai/route"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
+import { Cause, Clock, Context, DateTime, Effect, Equal, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
@@ -285,9 +285,12 @@ export const layer = Layer.effect(
       context: SessionContext.Loaded,
       buffer: Settings["buffer"],
       native: boolean,
+      automatic = false,
     ) {
       const agent = native || context.model.boundResponses ? undefined : yield* agents.get(Agent.ID.make("compaction"))
+      const summary = automatic ? context.model.boundPrimary?.summary() : undefined
       const model =
+        (summary && { ...context.model, model: summary }) ??
         (agent?.model &&
           (yield* models
             .resolve({ ...context.session, model: agent.model }, catalog.available, {
@@ -308,7 +311,8 @@ export const layer = Layer.effect(
       const settings = state.get()
       const context = trigger.context
 
-      if (context.model.boundResponses && trigger.reason !== "manual") return { status: "skipped" }
+      if (context.model.boundResponses && trigger.reason !== "manual" && !context.model.boundPrimary)
+        return { status: "skipped" }
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
       if (
@@ -319,7 +323,7 @@ export const layer = Layer.effect(
       const held = precomputed.get(context.session.id)
       precomputed.delete(context.session.id)
       const native = !context.model.boundResponses && context.model.compaction?.type === "native"
-      const model = yield* selectModel(context, settings.buffer, native)
+      const model = yield* selectModel(context, settings.buffer, native, trigger.reason !== "manual")
       // The provider just rejected this context, so the estimate ran low; the first attempt already aims below it.
       const budget =
         trigger.reason === "overflow"
@@ -509,6 +513,14 @@ export const layer = Layer.effect(
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
+      if (trigger.reason === "overflow" && context.model.boundPrimary) {
+        const keepIndex = keepID === undefined ? -1 : messages.findIndex((message) => message.id === keepID)
+        const lastUser = messages.findLastIndex((message) => message.type === "user")
+        if (keepIndex <= 0 || lastUser < keepIndex)
+          return yield* Effect.fail<Failure>({
+            error: { type: "compaction.failed", message: "Cannot compact overflow while retaining the current user input" },
+          })
+      }
 
       const previous = previousCompaction(messages)
       const prompt = buildPrompt(
@@ -668,12 +680,29 @@ export const layer = Layer.effect(
       background?: Background,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
+      if (context.model.boundPrimary) {
+        const current = yield* store.get(context.session.id)
+        if (
+          !current ||
+          !Equal.equals(current.model, context.session.model) ||
+          current.agent !== context.session.agent ||
+          !Equal.equals(current.location, context.session.location) ||
+          !(yield* context.model.boundPrimary.catalogCurrent)
+        )
+          return yield* Effect.fail<Failure>({
+            error: { type: "provider.unsupported-operation", message: "The bound compaction selection is no longer current" },
+          })
+      }
       if (prepared.event.result) {
         if (context.model.boundResponses && prepared.event.result.native !== undefined) {
           return yield* Effect.fail<Failure>({
             error: { type: "provider.unsupported-operation", message: "Subscription compaction requires a text summary" },
           })
         }
+        if (context.model.boundPrimary)
+          return yield* Effect.fail<Failure>({
+            error: { type: "provider.unsupported-operation", message: "Automatic subscription compaction requires a provider response" },
+          })
         return yield* fromHook(context, prepared.event.result, background)
       }
 
@@ -695,7 +724,7 @@ export const layer = Layer.effect(
         const request =
           unchanged ??
           flattenAndDropOldest(shrink.history, context, target) ??
-          (rejections > 0
+          (rejections > 0 || (trigger.reason === "overflow" && context.model.boundPrimary)
             ? undefined
             : asText
               ? flattenAndDropOldest(shrink.history, context, Number.POSITIVE_INFINITY)

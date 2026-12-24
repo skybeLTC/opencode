@@ -4,6 +4,7 @@ import { OpenAI } from "@opencode/ai/providers"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
+import { V1Migration } from "@opencode/core/database/v1-migration"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { llmClient } from "@opencode/core/effect/app-node-platform"
 import { Instructions } from "@opencode/core/instructions/index"
@@ -24,7 +25,11 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionStore } from "@opencode/core/session/store"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
+import { sql } from "drizzle-orm"
 import { DateTime, Deferred, Effect, Fiber, Schema } from "effect"
+import { createLegacyTables } from "./fixture/v1-session-tables"
 import { testEffect } from "./lib/effect"
 
 const decode = (checkpoint: { readonly native: { readonly messages: unknown } }) =>
@@ -35,6 +40,9 @@ const it = testEffect(
     LayerNode.group([
       Database.node,
       Bus.node,
+      FSUtil.node,
+      Global.node,
+      Project.node,
       SessionProjector.node,
       SessionInbox.node,
       SessionStore.node,
@@ -50,7 +58,7 @@ const it = testEffect(
   ),
 )
 
-const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {}) {
+const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean; migrated?: boolean } = {}) {
   const endpoint = options.endpoint ?? false
   const db = (yield* Database.Service).db
   const bus = yield* Bus.Service
@@ -158,13 +166,29 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
     .insert(ProjectTable)
     .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
     .run()
-  yield* bus.publish(SessionEvent.Created, {
-    sessionID,
-    projectID: Project.ID.global,
-    location: { directory: AbsolutePath.make("/project") },
-    slug: "native-compaction",
-    version: "test",
-  })
+  if (options.migrated) {
+    yield* createLegacyTables(db)
+    const id = SessionMessage.ID.create()
+    const message = JSON.stringify({
+      role: "user",
+      time: { created: 10 },
+      agent: Agent.defaultID,
+      model: { providerID: model.ref.providerID, modelID: model.ref.id },
+    })
+    yield* db.run(sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+      VALUES (${sessionID}, ${Project.ID.global}, 'native-compaction', '/project', 'Native fixture', '1', 1, 2)`)
+    yield* db.run(sql`INSERT INTO message VALUES (${id}, ${sessionID}, 10, 10, ${message})`)
+    yield* db.run(sql`INSERT INTO part VALUES ('prt_native', ${id}, ${sessionID}, 10, 10, '{"type":"text","text":"Original user"}')`)
+    expect(yield* V1Migration.run()).toEqual({ status: "completed" })
+  } else {
+    yield* bus.publish(SessionEvent.Created, {
+      sessionID,
+      projectID: Project.ID.global,
+      location: { directory: AbsolutePath.make("/project") },
+      slug: "native-compaction",
+      version: "test",
+    })
+  }
   const session = yield* store.get(sessionID)
   if (!session) return yield* Effect.die("Missing fixture session")
   const instructions = Instructions.make({
@@ -325,22 +349,25 @@ it.live(
   15000,
 )
 
-it.live("manual and automatic endpoint compaction keep the provider replacement unchanged", () =>
-  Effect.gen(function* () {
-    const fixture = yield* setup({ endpoint: true })
-    yield* fixture.prompt("Original user")
-    expect(yield* fixture.compact).toEqual({ status: "completed" })
-    yield* fixture.prompt("Later user")
-    expect(yield* fixture.overflow).toEqual({ status: "completed" })
-    const replacement = decode(yield* fixture.checkpoint)
-    expect(replacement[0]?.content).toEqual([Message.text("endpoint retained")])
-    expect(JSON.stringify(replacement)).not.toContain("Original user")
-    expect(fixture.state.calls).toBe(2)
-    expect(fixture.headers[0]?.get("x-http-hook")).toBe("compaction")
-    expect(fixture.bodies[0]).toMatchObject({ tools: [expect.objectContaining({ name: "read" })] })
-    expect(fixture.bodies[0]).not.toHaveProperty("context_management")
-  }),
-)
+for (const origin of ["fresh", "migrated"] as const) {
+  it.live(`${origin}: manual and overflow endpoint compaction keep the provider replacement unchanged`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ endpoint: true, migrated: origin === "migrated" })
+      if (origin === "fresh") yield* fixture.prompt("Original user")
+      expect(yield* fixture.compact).toEqual({ status: "completed" })
+      yield* fixture.prompt("Later user")
+      expect(yield* fixture.overflow).toEqual({ status: "completed" })
+      const replacement = decode(yield* fixture.checkpoint)
+      expect(replacement[0]?.content).toEqual([Message.text("endpoint retained")])
+      expect(JSON.stringify(replacement)).not.toContain("Original user")
+      expect(fixture.state.calls).toBe(2)
+      expect(fixture.headers[0]?.get("x-http-hook")).toBe("compaction")
+      expect(fixture.bodies[0]).toMatchObject({ tools: [expect.objectContaining({ name: "read" })] })
+      expect(JSON.stringify(fixture.bodies[0]).includes("Original user")).toBe(true)
+      expect(fixture.bodies[0]).not.toHaveProperty("context_management")
+    }),
+  )
+}
 
 it.live("automatic native failures, interruptions, and overflows retain the checkpoint", () =>
   Effect.gen(function* () {

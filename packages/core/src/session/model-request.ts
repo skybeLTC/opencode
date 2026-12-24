@@ -389,14 +389,17 @@ export const layer = Layer.effect(
                       )
                     : HttpClientRequest.fromWeb(before.request)
               const res = yield* handler(sent)
+              const response = new Response(
+                [204, 205, 304].includes(res.status) ? null : yield* Stream.toReadableStreamEffect(res.stream),
+                { status: res.status, headers: res.headers },
+              )
               const after = yield* hooks.trigger("session", "http.response", {
                 ...scope,
                 request: before.request,
-                response: new Response(
-                  [204, 205, 304].includes(res.status) ? null : yield* Stream.toReadableStreamEffect(res.stream),
-                  { status: res.status, headers: res.headers },
-                ),
+                response,
               })
+              if (kind === "compaction" && model.boundPrimary && after.response !== response)
+                return yield* Effect.fail(new Error("Automatic subscription compaction requires the original response"))
               return HttpClientResponse.fromWeb(sent, after.response)
             })
         : undefined

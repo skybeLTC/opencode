@@ -36,6 +36,7 @@ export type Outcome = Data.TaggedEnum<{
   }
   RecoverFull: {}
   Compacted: {}
+  BoundOverflow: { readonly failure: AIError }
   OutputLimit: { readonly needsContinuation: boolean }
 }>
 export const Outcome = Data.taggedEnum<Outcome>()
@@ -63,6 +64,7 @@ interface Input {
   readonly endsTurnTool?: string
   /** The runner owns compaction policy; the attempt invokes it only before durable output. */
   readonly recoverOverflow: Effect.Effect<boolean>
+  readonly recoverBoundOverflow?: boolean
 }
 
 const TOOLS_INTERRUPTED = { type: "aborted", message: "Tool execution interrupted" } as const
@@ -101,6 +103,7 @@ export const make = Effect.gen(function* () {
       started,
     })
     let endsTurn = false
+    let receivedEvent = false
     const toolRuns: Array<{
       readonly call: ToolCall
       readonly fiber: Fiber.Fiber<void, Permission.DeclinedError | QuestionTool.CancelledError>
@@ -139,6 +142,7 @@ export const make = Effect.gen(function* () {
       Stream.withSpan("LLM.stream", { attributes: modelAttributes }),
       Stream.runForEach((event) =>
         Effect.gen(function* () {
+          receivedEvent = true
           if (publisher.record().providerFailed) return
           // Wait here, where cancellation still works, rather than inside the uninterruptible publish.
           if (!publisher.hasStarted()) yield* Fiber.join(pendingStartSnapshot)
@@ -200,6 +204,17 @@ export const make = Effect.gen(function* () {
           input.handoffPrepared?.() === true
         )
           return yield* Effect.interrupt
+
+        if (
+          input.recoverBoundOverflow &&
+          !streamInterrupted &&
+          !receivedEvent &&
+          !input.isLocationClosed() &&
+          input.model.boundPrimary?.overflowed() &&
+          streamFailure instanceof AIError &&
+          isContextOverflowFailure(streamFailure)
+        )
+          return Outcome.BoundOverflow({ failure: streamFailure })
 
         if (
           !publisher.record().outputStarted &&

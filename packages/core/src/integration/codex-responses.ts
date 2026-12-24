@@ -69,16 +69,22 @@ const requestHeaders = new Set([
   "x-opencode-session",
 ])
 
-export interface Binding {
+export interface Binding extends Attempt {
   readonly baseURL: string
   readonly acceptsPackage: ManagedAccountPlugin["request"]["acceptsPackage"]
+  readonly newAttempt: (classifyOverflow: boolean) => Attempt
+}
+
+interface Attempt {
   readonly bind: (compiled: HttpClientRequest.HttpClientRequest) => HttpMiddleware
+  readonly overflowed: () => boolean
 }
 
 export function bind(
   value: Credential.OAuth,
   admission: Effect.Effect<(() => boolean) | undefined>,
   transport: ManagedAccountPlugin["request"],
+  classifyOverflow: boolean,
 ): Binding | undefined {
   const account = value.metadata?.accountID
   // Reject malformed stored header values without letting the HTTP client echo them in an error.
@@ -93,9 +99,28 @@ export function bind(
     authorization: `Bearer ${value.access}`,
   }
   const secrets = [value.access, account]
-  // A binding belongs to one model call, not to a middleware invocation or a retry.
-  let sent = false
-  const bindRequest: Binding["bind"] = (compiled) => {
+  // Keep the credential snapshot and admission checks; give each distinct call its own send latch.
+  const newAttempt = (classifyOverflow: boolean): Attempt => {
+    let sent = false
+    let overflowed = false
+    return {
+      overflowed: () => overflowed,
+      bind: (compiled) => bindRequest(
+        compiled,
+        () => {
+          if (sent) return false
+          sent = true
+          return true
+        },
+        classifyOverflow ? () => { overflowed = true } : undefined,
+      ),
+    }
+  }
+  const bindRequest = (
+    compiled: HttpClientRequest.HttpClientRequest,
+    claim: () => boolean,
+    markOverflow: (() => void) | undefined,
+  ): HttpMiddleware => {
     // Effect may supply a Node Buffer; Buffer.slice shares the original bytes.
     const bytes = compiled.body._tag === "Uint8Array" ? Uint8Array.from(compiled.body.body) : undefined
     const contentType = compiled.headers["content-type"]
@@ -125,14 +150,13 @@ export function bind(
         if (!current || !current())
           return yield* Effect.fail(new Error("Bound Codex Responses credential changed before send"))
         const run = Effect.runPromiseWith(yield* Effect.context())
-        if (sent) return yield* Effect.fail(new Error("Bound Codex Responses already attempted this request"))
-        sent = true
+        if (!claim()) return yield* Effect.fail(new Error("Bound Codex Responses already attempted this request"))
         const outbound = request.pipe(
           HttpClientRequest.bodyUint8Array(bytes.slice(), contentType),
           HttpClientRequest.setHeaders(headers),
         )
         return yield* Effect.suspend(() => send(outbound)).pipe(
-          Effect.flatMap((response) => safeResponse(response, secrets, endpoint)),
+          Effect.flatMap((response) => safeResponse(response, secrets, endpoint, markOverflow)),
           Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
           Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
           Effect.provideService(NoRedirect, true),
@@ -156,7 +180,7 @@ export function bind(
         )
       })
   }
-  return { baseURL: transport.baseURL, acceptsPackage: transport.acceptsPackage, bind: bindRequest }
+  return { baseURL: transport.baseURL, acceptsPackage: transport.acceptsPackage, ...newAttempt(classifyOverflow), newAttempt }
 }
 
 const decodeFrame = Schema.decodeUnknownOption(
@@ -176,13 +200,47 @@ function hasError(value: Schema.Json): boolean {
   )
 }
 
-function safeResponse(raw: HttpClientResponse.HttpClientResponse, secrets: readonly string[], endpoint: string) {
+const overflowCode = "context_length_exceeded"
+const decodeOverflow = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ error: Schema.Struct({ code: Schema.Literal(overflowCode) }) })),
+)
+
+const isOverflowResponse = (raw: HttpClientResponse.HttpClientResponse) =>
+  Effect.suspend(() => {
+    // Only inspect a small error envelope, never keep raw provider diagnostics.
+    const bytes = new Uint8Array(8 * 1024)
+    return raw.stream.pipe(
+      Stream.runFoldEffect(() => 0, (size, chunk) => {
+        if (size + chunk.byteLength > bytes.byteLength) return Effect.fail(undefined)
+        bytes.set(chunk, size)
+        return Effect.succeed(size + chunk.byteLength)
+      }),
+      Effect.map((size) => Option.isSome(decodeOverflow(new TextDecoder().decode(bytes.subarray(0, size))))),
+      Effect.orElseSucceed(() => false),
+    )
+  })
+
+function safeResponse(
+  raw: HttpClientResponse.HttpClientResponse,
+  secrets: readonly string[],
+  endpoint: string,
+  markOverflow: (() => void) | undefined,
+) {
   return Effect.gen(function* () {
     // Do not retain the original request, response, headers, or error body in any public response accessor.
     const request = HttpClientRequest.post(endpoint)
     if (raw.status !== 200) {
-      const body = Option.getOrUndefined(HttpClientResponse.toWeb(raw))?.body
-      if (body) yield* Effect.tryPromise({ try: () => body.cancel(), catch: () => undefined }).pipe(Effect.ignore)
+      if (raw.status === 400 && markOverflow) {
+        if (yield* isOverflowResponse(raw)) {
+          // HTTP response hooks see only this fixed classification. The runner also requires the
+          // attempt-local signal set here, so a hook cannot manufacture a recoverable rejection.
+          markOverflow()
+          return HttpClientResponse.fromWeb(request, Response.json({ error: { code: overflowCode } }, { status: 400 }))
+        }
+      } else {
+        const body = Option.getOrUndefined(HttpClientResponse.toWeb(raw))?.body
+        if (body) yield* Effect.tryPromise({ try: () => body.cancel(), catch: () => undefined }).pipe(Effect.ignore)
+      }
       if (raw.status < 200 || (raw.status >= 300 && raw.status < 400))
         return yield* Effect.fail(new Error("Unexpected Codex Responses HTTP status"))
       return HttpClientResponse.fromWeb(request, new Response(null, { status: raw.status }))

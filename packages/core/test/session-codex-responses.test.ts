@@ -22,7 +22,6 @@ import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContext } from "@opencode/core/session/context"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
-import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionProjector } from "@opencode/core/session/projector"
@@ -46,8 +45,13 @@ import { it } from "./lib/effect"
 
 const integrationID = Integration.ID.make("fixture-session-subscription")
 const providerID = Provider.ID.make(integrationID)
-const modelRef = Model.Ref.make({ providerID, id: Model.ID.make("gpt-6-session-test") })
-const catalog = [{ ...codexTextModel(modelRef.id), limit: { context: 200_000, output: 32_000 } }]
+const variant = Model.VariantID.make("high")
+const modelRef = Model.Ref.make({ providerID, id: Model.ID.make("gpt-6-session-test"), variant })
+const catalog = [{
+  ...codexTextModel(modelRef.id),
+  limit: { context: 200_000, output: 32_000 },
+  variants: [{ id: variant, settings: { reasoningEffort: "high" } }],
+}]
 const sessionID = Session.ID.make("ses_codex_responses_primary")
 const agentID = Agent.ID.make("build")
 const access = "synthetic-session-codex-access"
@@ -63,6 +67,11 @@ const response = [
 ]
   .map((event) => `data: ${JSON.stringify(event)}\n\n`)
   .join("")
+const summary = "## Objective\n- synthetic summary"
+const textResponse = (text = "OK") =>
+  new Response(response.replace('"delta":"OK"', `"delta":${JSON.stringify(text)}`), {
+    headers: { "content-type": "text/event-stream" },
+  })
 
 const session = Session.Info.make({
   id: sessionID,
@@ -173,7 +182,7 @@ function scenario<A, E>(
   })
 }
 
-const prepareSession = Effect.fnUntraced(function* (origin: "fresh" | "migrated") {
+const prepareSession = Effect.fnUntraced(function* (origin: "fresh" | "migrated", padding = "") {
   const db = (yield* Database.Service).db
   const bus = yield* Bus.Service
   const inbox = yield* SessionInbox.Service
@@ -188,7 +197,7 @@ const prepareSession = Effect.fnUntraced(function* (origin: "fresh" | "migrated"
     .insert(ProjectTable)
     .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
     .run()
-  const prompts = ["First synthetic question", "Latest synthetic question"]
+  const prompts = [`First synthetic question${padding}`, "Latest synthetic question"]
   if (origin === "migrated") {
     yield* createLegacyTables(db)
     yield* db.run(sql`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
@@ -366,47 +375,233 @@ describe("manual compaction for a persisted Codex alias", () => {
   )
 })
 
+const runPrimary = Effect.fnUntraced(function* () {
+  const inbox = yield* SessionInbox.Service
+  const runner = yield* SessionRunner.Service
+  yield* inbox.admit({
+    sessionID,
+    id: SessionMessage.ID.create(),
+    item: { type: "user", delivery: "steer", payload: { text: "Synthetic primary request" } },
+  })
+  return yield* runner.drain({ sessionID })
+})
+
+const expectBoundSends = Effect.fnUntraced(function* (sends: readonly Request[], count: number, summaryIndex: number) {
+  expect(sends).toHaveLength(count)
+  const bodies = yield* Effect.forEach(sends, (request) =>
+    Effect.gen(function* () {
+      expect(request.url).toBe(endpoint)
+      expect(request.redirect).toBe("error")
+      expect(request.headers.get("authorization")).toBe(`Bearer ${refreshedAccess}`)
+      expect(request.headers.get("chatgpt-account-id")).toBe(account)
+      expect(request.headers.get("session-id")).toBe(sessionID)
+      const body = yield* Effect.promise(() => request.clone().json())
+      expect(body).toMatchObject({ model: modelRef.id, stream: true, store: false, reasoning: { effort: "high" } })
+      expect(body).not.toHaveProperty("context_management")
+      expect(body).not.toHaveProperty("previous_response_id")
+      return body
+    }),
+  )
+  const summaryBody = Schema.decodeUnknownSync(Schema.Struct({
+    tool_choice: Schema.optional(Schema.Literal("none")),
+    tools: Schema.optional(Schema.Array(Schema.Unknown)),
+  }))(bodies[summaryIndex])
+  expect(summaryBody.tool_choice === "none" || (summaryBody.tool_choice === undefined && !summaryBody.tools?.length)).toBe(true)
+  expect(JSON.stringify(bodies[summaryIndex]).includes("You MUST use this format")).toBe(true)
+  const rebuilt = JSON.stringify(bodies.at(-1))
+  expect(rebuilt.includes(JSON.stringify(summary).slice(1, -1))).toBe(true)
+  expect(rebuilt.includes("Synthetic primary request")).toBe(true)
+})
+
 for (const origin of ["fresh", "migrated"] as const) {
-  it.effect(`${origin}: bound threshold compaction is currently skipped`, () =>
-    scenario(CodexResponses.headlessMethodID, (_state, sends) =>
-      Effect.gen(function* () {
-        yield* prepareSession(origin)
-        const context = yield* SessionContext.Service
-        const compaction = yield* SessionCompaction.Service
-        const { db } = yield* Database.Service
-        const bus = yield* Bus.Service
-        const selected = yield* context.select(sessionID)
-        yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
-        const loaded = yield* context.load(selected)
-        expect(loaded.model.boundResponses).toBe(true)
-        expect(loaded.model.model.route.compact).toBeUndefined()
-        const estimate = { measured: 250_000, estimated: 0 }
-        expect(yield* compaction.compact({ reason: "auto", context: loaded, estimate })).toEqual({ status: "skipped" })
-        expect(sends).toHaveLength(0)
-      }),
+  it.effect(`${origin}: compacts a due bound session before the primary request`, () =>
+    scenario(
+      CodexResponses.headlessMethodID,
+      (_state, sends) =>
+        Effect.gen(function* () {
+          yield* prepareSession(origin, " synthetic history".repeat(8_000))
+          const compaction = yield* SessionCompaction.Service
+          const store = yield* SessionStore.Service
+          yield* compaction.transform((editor) => editor.configure({ buffer: 175_000, keep: 512 }))
+          yield* runPrimary()
+          yield* expectBoundSends(sends, 2, 0)
+          const messages = yield* store.messages({ sessionID })
+          expect(messages.filter((message) => message.type === "compaction")).toEqual([
+            expect.objectContaining({ reason: "auto", status: "completed", summary }),
+          ])
+        }),
+      { respond: async (request) => textResponse((await request.clone().text()).includes("You MUST use this format") ? summary : "OK") },
     ),
   )
 
-  it.effect(`${origin}: a bound primary HTTP overflow does not trigger an alternate send`, () =>
-    scenario(CodexResponses.headlessMethodID, (_state, sends) =>
-      Effect.gen(function* () {
-        yield* prepareSession(origin)
-        const inbox = yield* SessionInbox.Service
-        const runner = yield* SessionRunner.Service
-        const store = yield* SessionStore.Service
-        yield* inbox.admit({ sessionID, id: SessionMessage.ID.create(), item: {
-          type: "user", delivery: "steer", payload: { text: "Synthetic primary request" },
-        } })
-        const failure = yield* runner.drain({ sessionID }).pipe(Effect.flip)
-        expect(failure).toBeInstanceOf(AIError)
-        expect(isContextOverflowFailure(failure)).toBe(false)
-        expect(sends.map((request) => request.url)).toEqual([endpoint])
-        expect((yield* store.messages({ sessionID })).some((message) => message.type === "compaction")).toBe(false)
-      }),
-      { respond: () => Response.json({ error: { code: "context_length_exceeded", type: "invalid_request_error" } }, { status: 400 }) },
+  it.effect(`${origin}: recovers a bound primary overflow once on the original account`, () => {
+    let requests = 0
+    return scenario(
+      CodexResponses.headlessMethodID,
+      (_state, sends) =>
+        Effect.gen(function* () {
+          yield* prepareSession(origin, " synthetic history".repeat(8_000))
+          const store = yield* SessionStore.Service
+          yield* runPrimary()
+          yield* expectBoundSends(sends, 3, 1)
+          expect(JSON.stringify(yield* Effect.promise(() => sends[0].clone().json()))).not.toContain("You MUST use this format")
+          const messages = yield* store.messages({ sessionID })
+          expect(messages.filter((message) => message.type === "compaction")).toEqual([
+            expect.objectContaining({ reason: "auto", status: "completed", summary }),
+          ])
+          expect(messages.filter((message) => message.type === "assistant")).toHaveLength(1)
+        }),
+      { respond: () => ++requests === 1 ? overflowResponse() : textResponse(requests === 2 ? summary : "OK") },
+    )
+  })
+}
+
+const overflowResponse = () => Response.json({ error: {
+  code: "context_length_exceeded",
+  message: `Synthetic raw provider diagnostic ${refreshedAccess} ${account}`,
+} }, { status: 400, headers: { "x-fixture-private": account } })
+
+describe("bound overflow stops closed", () => {
+  for (const mode of ["disabled", "generic", "oversized-diagnostic", "hook", "partial"] as const) {
+    it.effect(`does not compact after ${mode}`, () =>
+      scenario(
+        CodexResponses.headlessMethodID,
+        (_state, sends) =>
+          Effect.gen(function* () {
+            yield* prepareSession("fresh", " synthetic history".repeat(8_000))
+            const compaction = yield* SessionCompaction.Service
+            const hooks = yield* PluginHooks.Service
+            const store = yield* SessionStore.Service
+            if (mode === "disabled") yield* compaction.transform((editor) => editor.configure({ auto: false }))
+            if (mode === "hook") yield* hooks.register("session", "http.response", (event) =>
+              Effect.sync(() => { event.response = Response.json({ error: { code: "context_length_exceeded" } }, { status: 400 }) }),
+            )
+            const error = yield* runPrimary().pipe(Effect.flip)
+            expect(error).toBeInstanceOf(AIError)
+            expect(isContextOverflowFailure(error)).toBe(mode === "disabled" || mode === "hook")
+            expect(JSON.stringify(error).includes(refreshedAccess)).toBe(false)
+            expect(JSON.stringify(error).includes(account)).toBe(false)
+            expect(sends).toHaveLength(1)
+            expect((yield* store.messages({ sessionID })).some((message) => message.type === "compaction")).toBe(false)
+          }),
+        {
+          respond: () => {
+            if (mode === "partial") return new Response(
+              response.slice(0, response.indexOf('data: {"type":"response.output_item.done"')) +
+                'data: {"type":"error","code":"context_length_exceeded"}\n\n',
+              { headers: { "content-type": "text/event-stream" } },
+            )
+            if (mode === "disabled") return overflowResponse()
+            return Response.json({ error: {
+              code: mode === "oversized-diagnostic" ? "context_length_exceeded" : "invalid_parameter",
+              message: mode === "oversized-diagnostic" ? "x".repeat(8 * 1024) : "context_length_exceeded",
+            } }, { status: 400 })
+          },
+        },
+      ),
+    )
+  }
+
+  for (const phase of ["overflow", "summary"] as const) {
+    it.effect(`a replacement login after ${phase} never receives the follow-up`, () => {
+      let count = 0
+      return scenario(
+        CodexResponses.headlessMethodID,
+        (state, sends) =>
+          Effect.gen(function* () {
+            yield* prepareSession("fresh", " synthetic history".repeat(8_000))
+            const hooks = yield* PluginHooks.Service
+            const store = yield* SessionStore.Service
+            const services = yield* Effect.context<Database.Service | Bus.Service>()
+            yield* hooks.register("session", "http.response", (event) =>
+              Effect.gen(function* () {
+                if (phase === "overflow" ? event.kind !== "primary" : event.kind !== "compaction") return
+                if (phase === "overflow") {
+                  expect(event.response.headers.has("x-fixture-private")).toBe(false)
+                  expect(yield* Effect.promise(() => event.response.clone().json())).toEqual({
+                    error: { code: "context_length_exceeded" },
+                  })
+                }
+                yield* Credential.codexAliases.remove(state.saved.id)
+                if (state.saved.value.type !== "oauth") return yield* Effect.die("Expected a fixture OAuth login")
+                const replacement = yield* Credential.codexAliases.create({
+                  integrationID,
+                  label: integrationID,
+                  value: { ...state.saved.value, access: "synthetic-replacement-access" },
+                }).pipe(Effect.orDie)
+                expect(replacement.id).not.toBe(state.saved.id)
+              }).pipe(Effect.provideContext(services)),
+            )
+            yield* runPrimary().pipe(Effect.flip)
+            const messages = yield* store.messages({ sessionID })
+            expect(messages.some((message) => message.type === "compaction" && message.status === "completed"))
+              .toBe(phase === "summary")
+            expect(sends).toHaveLength(phase === "summary" ? 2 : 1)
+            expect(state.refreshes()).toBe(1)
+          }),
+        { respond: () => ++count === 1 ? overflowResponse() : textResponse(summary) },
+      )
+    })
+  }
+
+  it.effect("a second overflow never starts a second compaction", () => {
+    let count = 0
+    return scenario(
+      CodexResponses.headlessMethodID,
+      (_state, sends) =>
+        Effect.gen(function* () {
+          yield* prepareSession("fresh", " synthetic history".repeat(8_000))
+          const failure = yield* runPrimary().pipe(Effect.flip)
+          expect(isContextOverflowFailure(failure)).toBe(true)
+          yield* expectBoundSends(sends, 3, 1)
+        }),
+      { respond: () => ++count === 2 ? textResponse(summary) : overflowResponse() },
+    )
+  })
+
+  it.effect("does not send a summary after the Session switches model at the rejected primary", () =>
+    scenario(
+      CodexResponses.headlessMethodID,
+      (_state, sends) =>
+        Effect.gen(function* () {
+          yield* prepareSession("fresh", " synthetic history".repeat(8_000))
+          const bus = yield* Bus.Service
+          const hooks = yield* PluginHooks.Service
+          yield* hooks.register("session", "http.response", (event) =>
+            event.kind !== "primary" ? Effect.void : bus.publish(SessionEvent.ModelSelected, {
+              sessionID,
+              model: Model.Ref.make({ providerID, id: Model.ID.make("switch-fixture-model") }),
+            }),
+          )
+          yield* runPrimary().pipe(Effect.flip)
+          expect(sends).toHaveLength(1)
+        }),
+      { respond: overflowResponse },
     ),
   )
-}
+
+  for (const trigger of ["threshold", "overflow"] as const) {
+    it.effect(`${trigger}: a compaction hook cannot change the selected wire variant`, () =>
+      scenario(
+        CodexResponses.headlessMethodID,
+        (_state, sends) =>
+          Effect.gen(function* () {
+            yield* prepareSession("fresh", " synthetic history".repeat(8_000))
+            const compaction = yield* SessionCompaction.Service
+            const hooks = yield* PluginHooks.Service
+            if (trigger === "threshold")
+              yield* compaction.transform((editor) => editor.configure({ buffer: 175_000, keep: 512 }))
+            yield* hooks.register("session", "compaction", (event) =>
+              Effect.sync(() => { event.options.reasoningEffort = "low" }),
+            )
+            yield* runPrimary().pipe(Effect.flip)
+            expect(sends).toHaveLength(trigger === "threshold" ? 0 : 1)
+          }),
+        { respond: overflowResponse },
+      ),
+    )
+  }
+})
 
 describe("Session primary Codex Responses route for a persisted alias", () => {
   for (const methodID of [CodexResponses.browserMethodID, CodexResponses.headlessMethodID]) {
