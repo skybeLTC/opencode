@@ -10,7 +10,9 @@ import type { PersistentPty } from "./persistent-pty.js"
 import { Cause, Context, Effect, Exit, Latch, Layer, Logger, Queue, References, Scope, Semaphore } from "effect"
 import { Bus } from "./bus.js"
 import { PluginHost } from "./plugin/host.js"
+import { PluginManagedOAuth } from "./plugin/managed-oauth.js"
 import { type Failure, type Generation, Service } from "./plugin/service.js"
+import { LocationLifecycle } from "./location-lifecycle.js"
 import { State } from "./state.js"
 
 export { awaitActivation, type Failure, type Generation, type Interface, Service } from "./plugin/service.js"
@@ -19,6 +21,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const lifecycle = yield* LocationLifecycle.Service
     const scope = yield* Scope.make()
     // One slot per requested definition in activation order, including ones whose setup failed, so
     // the prefix diff below stays index-aligned and a failed revision is not retried until it changes.
@@ -60,9 +63,17 @@ const layer = Layer.effect(
     })
     const hostContext = yield* Effect.context<Effect.Services<ReturnType<typeof PluginHost.make>>>()
     const load = Effect.fnUntraced(function* (plugin: Generation) {
-      const activation: Activation = { plugin, scope: yield* Scope.fork(scope) }
+      const oauth = plugin.failClosed && plugin.oauth && plugin.source?.type === "local"
+        ? { controller: PluginManagedOAuth.make(plugin.oauth, () => closed || lifecycle.isClosed()), target: plugin.source.path }
+        : undefined
+      const activation: Activation = {
+        plugin,
+        scope: yield* Scope.fork(scope),
+        ...(oauth ? { authority: oauth.controller } : {}),
+      }
       const inherit = yield* State.inherit()
       const grouped = State.group((failure, refresh) => {
+        activation.authority?.retire()
         activation.failure = {
           error: `Plugin disabled after ${failure.state}.transform failed. Check server logs for details.`,
           ref: `err_${crypto.randomUUID().slice(0, 8)}`,
@@ -76,8 +87,9 @@ const layer = Layer.effect(
           release: holdUnsafe(),
         })
       })
-      const host = yield* PluginHost.make({ list }, plugin.id).pipe(Effect.provideContext(hostContext))
+      const host = yield* PluginHost.make({ list }, plugin.id, oauth).pipe(Effect.provideContext(hostContext))
       const exit = yield* Effect.suspend(() => plugin.effect(host)).pipe(
+        Effect.andThen(oauth?.controller.commit ?? Effect.void),
         grouped,
         inherit,
         Effect.updateContext((context: Context.Context<never>) =>
@@ -87,9 +99,11 @@ const layer = Layer.effect(
           ),
         ),
         Effect.withSpan("Plugin.load", { attributes: { "plugin.id": plugin.id } }),
-        Effect.onExit((exit) =>
-          Exit.isFailure(exit) && !activation.failure ? Scope.close(activation.scope, exit) : Effect.void,
-        ),
+        Effect.onExit((exit) => {
+          if (Exit.isSuccess(exit)) return Effect.void
+          activation.authority?.retire()
+          return activation.failure ? Effect.void : Scope.close(activation.scope, exit)
+        }),
         Effect.exit,
       )
       if (activation.failure || Exit.isSuccess(exit)) return { activation } as const
@@ -126,7 +140,8 @@ const layer = Layer.effect(
               const current = Array.from(active.values())
               const changed = definitions.findIndex((definition, index) => {
                 const entry = current[index]
-                return entry?.plugin.id !== definition.id || entry.plugin.revision !== definition.revision
+                return entry?.plugin.id !== definition.id || entry.plugin.revision !== definition.revision ||
+                  (entry.activation?.failure === undefined && entry.activation?.authority?.retired() === true)
               })
               const prefix = changed === -1 ? definitions.length : changed
               for (const definition of definitions.slice(0, prefix)) {
@@ -143,6 +158,7 @@ const layer = Layer.effect(
                 Effect.gen(function* () {
                   // Registrations are ordered by setup, so only the unchanged prefix can stay alive.
                   const previous = new Map(Array.from(active.entries()).slice(prefix))
+                  for (const slot of previous.values()) slot.activation?.authority?.retire()
                   yield* Effect.forEach(
                     Array.from(previous.entries()).toReversed(),
                     ([id, slot]) =>
@@ -258,16 +274,18 @@ const layer = Layer.effect(
       Effect.forkScoped,
     )
 
-    const close = (exit: Exit.Exit<unknown, unknown>) =>
-      lock.withPermit(
+    const close = (exit: Exit.Exit<unknown, unknown>) => Effect.suspend(() => {
+      closed = true
+      for (const slot of active.values()) slot.activation?.authority?.retire()
+      return lock.withPermit(
         Effect.gen(function* () {
-          closed = true
           pending.clear()
           ready.openUnsafe()
           active.clear()
           yield* State.shutdown(Scope.close(scope, exit))
         }),
       )
+    })
     yield* Effect.addFinalizer(close)
 
     return Service.of({
@@ -299,6 +317,7 @@ type Slot = {
 type Activation = {
   readonly plugin: Generation
   readonly scope: Scope.Closeable
+  readonly authority?: Pick<ReturnType<typeof PluginManagedOAuth.make>, "retired" | "retire">
   failure?: { readonly error: string; readonly ref: string }
 }
 
@@ -326,5 +345,5 @@ export const node: LayerNode.Provider<Service, PersistentPty.UnavailableError, t
   Node.makeLocationNode({
     service: Service,
     layer,
-    deps: [PluginHost.requirements],
+    deps: [PluginHost.requirements, LocationLifecycle.node],
   })

@@ -149,7 +149,29 @@ const load = Effect.fn("PluginModule.load")(function* (
     id: Host.packageID(installed ?? { directory: operation.target }),
     effect: () => Effect.void,
   }
-  const revision = JSON.stringify([operation, server ? server.version : installed?.revision])
+  const { authorization, authorizedOAuth, ...declaration } = operation
+  const oauth = entrypoint && server && integrity !== undefined && authorizedOAuth && authorization
+    ? {
+        methods: authorizedOAuth,
+        source: authorization,
+        recheck: authorization.recheck.pipe(Effect.flatMap((current) => {
+          if (!current) return Effect.succeed(false)
+          return Effect.tryPromise(async () => {
+            const live = Host.resolve({ directory: operation.target })
+            if (live.server !== entrypoint || live.tui || live.rpc || live.gui) return false
+            const bytes = await readFile(fileURLToPath(entrypoint))
+            return `sha256:${Hash.sha256(bytes)}` === integrity
+          }).pipe(
+            Effect.orElseSucceed(() => false),
+            Effect.map((matches) => {
+              if (!matches) authorization.revoke()
+              return matches && authorization.current()
+            }),
+          )
+        })),
+      }
+    : undefined
+  const revision = JSON.stringify([declaration, server ? server.version : installed?.revision, authorizedOAuth, oauth?.source.revision])
   // A local plugin's `./gui-experimental` bundle is outside the server entry's import graph: watch it, and let its
   // content change the GUI's revision, so an edit reloads the GUI like a server or TUI edit reloads theirs. A package's
   // bundle changes only with its installed version. The GUI's revision is a hash: windows receive it, and the operation
@@ -178,9 +200,7 @@ const load = Effect.fn("PluginModule.load")(function* (
       : undefined,
     revision,
     ...(integrity === undefined ? {} : { failClosed: true }),
-    ...(server && integrity !== undefined && operation.authorizedOAuth
-      ? { authorizedOAuth: operation.authorizedOAuth }
-      : {}),
+    ...(oauth ? { oauth } : {}),
     source: source(operation.target, installed?.version),
     effect: (host) => plugin.effect({ ...host, options: operation.options }),
   } satisfies Generation

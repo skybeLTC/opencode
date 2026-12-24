@@ -12,10 +12,12 @@ import { Artifact } from "../artifact.js"
 import { AISDK } from "../aisdk.js"
 import { Automation } from "../automation.js"
 import { Command } from "../command.js"
+import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { Environment } from "../environment/index.js"
 import { Bus } from "../bus.js"
 import { Integration } from "../integration.js"
+import { codexAliasPolicy } from "../integration/alias-policy.js"
 import { IntegrationConnection } from "../integration/connection.js"
 import { KV } from "../kv.js"
 import { Location } from "../location.js"
@@ -39,6 +41,7 @@ import { WorktreeStrategies } from "../worktree/strategies.js"
 import { Generate } from "../generate.js"
 import { Permission } from "../permission.js"
 import { PluginHooks } from "./hooks.js"
+import type { PluginManagedOAuth } from "./managed-oauth.js"
 import type { Interface } from "../plugin.js"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 
@@ -52,7 +55,11 @@ const isRpcType = (type: string): type is RpcEvent["type"] => type.startsWith("r
 const isRpcEvent = (event: Event.Payload): event is RpcEvent => isRpcType(event.type)
 const isPublicEvent = (event: Event.Payload): event is EventManifest.ServerEvent | RpcEvent =>
   EventManifest.isServer(event) || isRpcEvent(event)
-export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interface, "list">, pluginID: string) {
+export const make = Effect.fn("PluginHost.make")(function* (
+  plugin: Pick<Interface, "list">,
+  pluginID: string,
+  oauth?: { readonly controller: ReturnType<typeof PluginManagedOAuth.make>; readonly target: string },
+) {
   const app = yield* App.Service
   const agents = yield* Agent.Service
   const artifacts = yield* Artifact.Service
@@ -63,6 +70,7 @@ export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interfa
   const commands = yield* Command.Service
   const bus = yield* Bus.Service
   const integration = yield* Integration.Service
+  const config = yield* Config.Service
   const kv = yield* KV.Service
   const mcp = yield* Mcp.Service
   const environment = yield* Environment.Service
@@ -288,6 +296,19 @@ export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interfa
       }) as Plugin.Context["event"]["subscribe"],
     },
     experimental: {
+      registerManagedOAuth: (input) => oauth
+        ? oauth.controller.stage(input, (declaration, guard) => {
+            const policy = codexAliasPolicy(config, oauth.target)
+            const recheck = guard.recheck.pipe(Effect.flatMap((valid) => valid ? policy.pluginAllowed : Effect.succeed(false)),
+              Effect.tap((valid) => Effect.sync(() => { if (!valid) oauth.controller.retire() })),
+            )
+            return policy.pluginAllowed.pipe(Effect.flatMap((allowed) =>
+              allowed
+                ? integration.delegateNativeOAuth(declaration, { ...guard, recheck }, policy)
+                : Effect.fail(new Error("Plugin is blocked from delegating native OAuth")),
+            ))
+          })
+        : Effect.fail(new Error("Plugin is not authorized to delegate native OAuth")),
       terminal: {
         read: (input) => persistentPty.read(input.sessionID, input.lines),
       },
@@ -657,6 +678,7 @@ export const requirements = LayerNode.group([
   Provider.node,
   Model.node,
   Command.node,
+  Config.node,
   Bus.node,
   Integration.node,
   KV.node,

@@ -382,6 +382,7 @@ export function fromPromise(plugin: Plugin) {
               ),
           },
           experimental: {
+            registerManagedOAuth: (input) => run(host.experimental.registerManagedOAuth(input)),
             terminal: {
               read: adaptApiMethod(ExperimentalEndpoints["persistentPty.read"], host.experimental.terminal.read),
             },

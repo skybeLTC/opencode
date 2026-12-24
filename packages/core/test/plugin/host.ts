@@ -69,6 +69,7 @@ export function host(overrides: Overrides = {}): Plugin.Context {
     },
     event: { subscribe: events(overrides.event?.subscribe ?? (() => Stream.empty)) },
     experimental: overrides.experimental ?? {
+      registerManagedOAuth: () => Effect.fail(new Error("No managed OAuth registration in this fixture")),
       terminal: {
         read: () => Effect.die("unused experimental.terminal.read"),
       },

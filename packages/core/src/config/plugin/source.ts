@@ -22,6 +22,7 @@ export type Operation =
       readonly options: Record<string, unknown>
       readonly integrity?: string
       readonly authorizedOAuth?: readonly ConfigPlugin.OAuthMethod[]
+      readonly authorization?: ConfigPluginAuthorization.Snapshot
       readonly mtime?: number
     }
   | {
@@ -79,7 +80,7 @@ export const layer = Layer.effect(
     return Service.of({
       operations: Effect.fn("ConfigPluginSource.operations")(function* () {
         const entries = yield* config.entries()
-        const operations = yield* scan(fs, location, entries, config.literalPluginAuthorizations)
+        const operations = yield* scan(fs, location, entries, config.pluginAuthorization)
         yield* watchConfiguredSources(entries, operations)
         return operations
       }),
@@ -135,7 +136,7 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
   fs: FSUtil.Interface,
   location: Location.Interface,
   entries: readonly Entry[],
-  literal: Config.Interface["literalPluginAuthorizations"],
+  authorizationFor: Config.Interface["pluginAuthorization"],
 ) {
   const discovered = yield* Effect.forEach(
     entries.filter((entry): entry is Directory => entry.type === "directory"),
@@ -156,8 +157,11 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
           : operation.target.startsWith("./") || operation.target.startsWith("../")
             ? path.resolve(directory, operation.target)
             : operation.target
-        const authorizedOAuth = ConfigPluginAuthorization.methods(literal?.(entry) ?? [], configured)
-        return { ...operation, target, ...(authorizedOAuth === undefined ? {} : { authorizedOAuth }) }
+        const authorization = authorizationFor?.(entry)
+        const authorizedOAuth = authorization?.current()
+          ? ConfigPluginAuthorization.methods(authorization.entries, configured)
+          : undefined
+        return { ...operation, target, ...(authorizedOAuth && authorization ? { authorizedOAuth, authorization } : {}) }
       }),
     )
   const resolved = yield* Effect.forEach(configured, (operation) =>

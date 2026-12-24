@@ -6,9 +6,10 @@ import { App } from "../../app.js"
 import { Credential } from "../../credential.js"
 import { Config } from "../../config.js"
 import { Integration } from "../../integration.js"
+import { codexAliasPolicy } from "../../integration/alias-policy.js"
 import { CodexResponses } from "../../integration/codex-responses.js"
 import { installedManagedAccountPlugin } from "../../integration/managed-account-plugin.js"
-import { ManagedPolicy } from "../../managed-policy.js"
+import { NativeOAuthAdmission } from "../../integration/native-oauth-admission.js"
 import type { Model } from "../../model.js"
 import { OauthCallbackPage } from "../../oauth/page.js"
 import { OauthRedirect } from "../../oauth/redirect.js"
@@ -193,15 +194,10 @@ const headless = (app: App.Info, integrationID: Integration.ID) =>
           instructions: `Enter code: ${device.user_code}`,
           callback: Effect.gen(function* () {
             while (true) {
-              const response = yield* Effect.tryPromise({
-                try: (signal) =>
-                  fetch(`${issuer}/api/accounts/deviceauth/token`, {
-                    method: "POST",
-                    headers: headers("application/json", app),
-                    body: JSON.stringify({ device_auth_id: device.device_auth_id, user_code: device.user_code }),
-                    signal,
-                  }),
-                catch: (cause) => cause,
+              const response = yield* oauthFetch(`${issuer}/api/accounts/deviceauth/token`, {
+                method: "POST",
+                headers: headers("application/json", app),
+                body: JSON.stringify({ device_auth_id: device.device_auth_id, user_code: device.user_code }),
               })
               if (response.ok) {
                 const data = (yield* Effect.promise(() => response.json())) as {
@@ -233,41 +229,6 @@ const codexMethods = (app: App.Info, integrationID: Integration.ID) => [
   browser(app, integrationID),
   headless(app, integrationID),
 ]
-
-function aliasUseDenial(
-  policies: ReturnType<typeof ManagedPolicy.statements>,
-  target: Integration.ID,
-  account?: string,
-) {
-  const provider = ManagedPolicy.match(policies, "provider.use", target)
-  if (provider?.effect === "deny") return provider
-  if (account === undefined) return
-  const integration = ManagedPolicy.match(policies, "integration.use", ManagedPolicy.integrationResource(target, account))
-  if (integration?.effect === "deny") return integration
-}
-
-/** Internal policy for the two alias login slots; the native authorization method handles only OAuth. */
-export function codexAliasPolicy(config: Config.Interface, pluginEntry?: string) {
-  const policies = config.entries().pipe(Effect.map(ManagedPolicy.statements))
-  const pluginAllowed = (current: ReturnType<typeof ManagedPolicy.statements>) =>
-    pluginEntry === undefined || ManagedPolicy.decision(current, "plugin.use", pluginEntry) !== "deny"
-  return {
-    check: (target, account, operation) => Effect.gen(function* () {
-      const current = yield* policies
-      if (!pluginAllowed(current))
-        return yield* new Integration.AuthorizationError({ cause: new Error("Managed account plugin is blocked by policy") })
-      for (const id of operation === "login" ? [Integration.ID.make("openai"), target] : [target]) {
-        const connect = ManagedPolicy.match(current, "integration.connect", id)
-        if (connect?.effect === "deny")
-          return yield* new Integration.AuthorizationError({ cause: new Error(`${connect.message}: connecting ${id} is not allowed`) })
-      }
-      const denied = aliasUseDenial(current, target, account)
-      if (denied)
-        return yield* new Integration.AuthorizationError({ cause: new Error(`${denied.message}: using ${target} is not allowed`) })
-    }),
-    allowsUse: (target, account) => policies.pipe(Effect.map((current) => pluginAllowed(current) && !aliasUseDenial(current, target, account))),
-  } satisfies Pick<Parameters<Integration.Interface["registerCodexAliasOAuth"]>[0], "check" | "allowsUse">
-}
 
 function codexModelEligible(model: Model.Info, plan: ReadonlySet<string> | undefined) {
   if (plan) return plan.has(model.id)
@@ -425,15 +386,25 @@ function refresh(methodID: Integration.MethodID, value: Pick<Credential.OAuth, "
 }
 
 function request<A>(url: string, init: RequestInit) {
-  return Effect.tryPromise({
-    try: async (signal) => {
-      const response = await fetch(url, { ...init, signal })
+  return oauthFetch(url, init).pipe(Effect.flatMap((response) =>
+    Effect.tryPromise({ try: () => {
       if (!response.ok) throw new Error(`Request failed: ${response.status}`)
       return response.json() as Promise<A>
+    }, catch: (cause) => cause }),
+  ))
+}
+
+const oauthFetch = (url: string, init: RequestInit) => Effect.gen(function* () {
+  const admission = yield* NativeOAuthAdmission
+  if (admission && !(yield* admission.check)) return yield* Effect.fail(new Error("Native OAuth is no longer available"))
+  return yield* Effect.tryPromise({
+    try: (signal) => {
+      if (admission && !admission.current()) throw new Error("Native OAuth is no longer available")
+      return fetch(url, { ...init, signal })
     },
     catch: (cause) => cause,
   })
-}
+})
 
 function credential(methodID: Integration.MethodID, tokens: TokenResponse) {
   const accountID = extractAccountID(tokens)

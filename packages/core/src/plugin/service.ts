@@ -6,6 +6,7 @@ import { Plugin } from "@opencode/schema/plugin"
 import type { ConfigPlugin } from "@opencode/schema/config/plugin"
 import type { Plugin as PluginDefinition } from "@opencode/plugin/effect/plugin"
 import { Context, type Effect, type Exit } from "effect"
+import type { ConfigPluginAuthorization } from "../config/plugin/authorization.js"
 
 export interface Interface {
   readonly activate: (plugins: readonly Generation[], failures?: readonly Failure[]) => Effect.Effect<void>
@@ -25,7 +26,11 @@ export type Generation = PluginDefinition & {
   readonly revision: string
   /** A verified server entry must not be restored after a failed replacement. */
   readonly failClosed?: true
-  readonly authorizedOAuth?: readonly ConfigPlugin.OAuthMethod[]
+  readonly oauth?: {
+    readonly methods: readonly ConfigPlugin.OAuthMethod[]
+    readonly source: ConfigPluginAuthorization.Snapshot
+    readonly recheck: Effect.Effect<boolean>
+  }
   readonly source?: Plugin.Source
   readonly features?: Plugin.Features
   /**

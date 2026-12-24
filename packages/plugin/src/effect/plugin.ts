@@ -3,6 +3,7 @@ import type { Location } from "@opencode/schema/location"
 import type { Effect, Scope } from "effect"
 import type { PluginOptions } from "../options.js"
 import type { App } from "../app.js"
+import type { ManagedOAuth } from "../managed-oauth.js"
 import type { AgentDomain } from "./agent.js"
 import type { ExperimentalArtifactDomain } from "./artifact.js"
 import type { AISDKDomain } from "./aisdk.js"
@@ -34,6 +35,8 @@ export interface Context {
   readonly credential: Pick<CredentialApi<unknown>, "activate">
   readonly event: EventDomain
   readonly experimental: {
+    /** During setup only; requires explicit host authorization for this native method. */
+    readonly registerManagedOAuth: (input: ManagedOAuth) => Effect.Effect<void, unknown>
     readonly terminal: Pick<ExperimentalApi<unknown>["persistentPty"], "read">
     /** Stateless generation with a model and a prompt: no session, history or tools. Video jobs are server-only for now. */
     readonly generate: Omit<ExperimentalGenerateApi<unknown>, "video">

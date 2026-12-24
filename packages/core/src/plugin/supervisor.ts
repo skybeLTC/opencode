@@ -53,6 +53,8 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
 
     const plugin = yield* modules.load(operation, { install }).pipe(
       Effect.catchCause((cause) => {
+        // A verified package that can no longer load loses this shared authorization snapshot.
+        operation.authorization?.revoke()
         const ref = `err_${crypto.randomUUID().slice(0, 8)}`
         const error = Cause.squash(cause)
         return Effect.logWarning("failed to load plugin", { target: operation.target, ref, cause }).pipe(
