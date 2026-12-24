@@ -11,7 +11,7 @@ import { codexAliasPolicy } from "@opencode/core/integration/alias-policy"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigPolicy } from "@opencode/schema/config/policy"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { aliasFixture } from "./fixture/codex-alias"
+import { registerFixtureAliasOAuth } from "./fixture/codex-alias"
 import { eventually } from "./lib/eventually"
 import { testEffect } from "./lib/effect"
 
@@ -91,8 +91,7 @@ it.effect("applies the built-in policy before authorization and checks it again 
     const config = yield* Config.Service
     const fixtureConfig = yield* Config.Test
     let opens = 0
-    yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    yield* registerFixtureAliasOAuth(integration, {
       native: method(() => { opens++ }),
       ...codexAliasPolicy(config),
     })
@@ -141,13 +140,13 @@ it.effect("only a trusted registration can create an alias; normal OAuth overrid
     }
     yield* integration.transform((editor) => editor.method.update(replacement))
     expect(yield* connect(integration).pipe(Effect.flip)).toBeInstanceOf(Integration.AuthorizationError)
-    yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    yield* registerFixtureAliasOAuth(integration, {
       native: method(() => {}),
       allowsUse: () => Effect.succeed(true),
       check: (_, account) => Effect.sync(() => { checks.push(account) }),
     })
     expect((yield* integration.get(integrationID))?.methods).toEqual([
+      expect.objectContaining({ id: CodexResponses.headlessMethodID }),
       expect.objectContaining({ id: methodID, form: [expect.objectContaining({ key: "providerID", required: true })] }),
     ])
     const { attemptID } = yield* connect(integration)
@@ -168,8 +167,7 @@ it.effect("rejects invalid and occupied names before authorize and rechecks avai
   Effect.gen(function* () {
     const integration = yield* Integration.Service
     let opens = 0
-    yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    yield* registerFixtureAliasOAuth(integration, {
       native: method(() => { opens++ }),
       allowsUse: () => Effect.succeed(true),
       check: () => Effect.void,
@@ -200,8 +198,7 @@ it.live("renames a subscription locally, preserving its grant without accepting 
     if (connection?.type !== "credential") throw new Error("Missing projected alias connection")
     const connectionID = connection.id
     const rename = (to: Integration.ID) => integration.renameCodexAlias({ from: target, to, connectionID })
-    yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    yield* registerFixtureAliasOAuth(integration, {
       native: method(() => { throw new Error("Rename must not open OAuth") }),
       allowsUse: () => Effect.succeed(true),
       check: (requested, account) => {
@@ -234,8 +231,7 @@ it.effect("failed, cancelled and removed OAuth registrations cannot create an al
     const registrationScope = yield* Scope.fork(yield* Scope.Scope)
     let exchanges = 0
     const native = method(() => {})
-    yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    yield* registerFixtureAliasOAuth(integration, {
       native: {
         ...native,
         authorize: (answer) => native.authorize(answer).pipe(Effect.map((authorization) =>
@@ -272,8 +268,7 @@ it.effect("does not begin a native login if its alias registration retired durin
     const integration = yield* Integration.Service
     const entered = yield* Deferred.make<void>()
     const release = yield* Deferred.make<void>()
-    const registration = yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    const registration = yield* registerFixtureAliasOAuth(integration, {
       native: method(() => { throw new Error("Retired native authorization ran") }),
       allowsUse: () => Effect.succeed(true),
       check: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
@@ -305,8 +300,8 @@ it.live("ordinary methods never adopt a saved managed owner before registration 
     const scope = yield* Scope.fork(yield* Scope.Scope)
     for (const retired of [false, true]) {
       if (retired) {
-        yield* integration.registerCodexAliasOAuth({
-          adapter: aliasFixture, native: method(() => {}), allowsUse: () => Effect.succeed(true), check: () => Effect.void,
+        yield* registerFixtureAliasOAuth(integration, {
+          native: method(() => {}), allowsUse: () => Effect.succeed(true), check: () => Effect.void,
         }).pipe(Scope.provide(scope))
         expect((yield* integration.get(integrationID))?.methods.map((entry) => "id" in entry && entry.id)).toContain(methodID)
         yield* Scope.close(scope, Exit.void)
@@ -326,8 +321,7 @@ it.live("ordinary methods never adopt a saved managed owner before registration 
 it.effect("two successful callbacks targeting the same Provider ID complete only one login", () =>
   Effect.gen(function* () {
     const integration = yield* Integration.Service
-    yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    yield* registerFixtureAliasOAuth(integration, {
       native: method(() => {}),
       allowsUse: () => Effect.succeed(true),
       check: () => Effect.void,
@@ -346,8 +340,7 @@ it.effect("does not persist a successful callback after expiry even before the s
   Effect.gen(function* () {
     const integration = yield* Integration.Service
     const now = yield* Clock.currentTimeMillis
-    yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    yield* registerFixtureAliasOAuth(integration, {
       native: method(() => {}, now + 10), check: () => Effect.void, allowsUse: () => Effect.succeed(true),
     })
     const { attemptID } = yield* connect(integration)
@@ -363,8 +356,7 @@ it.live("auto OAuth reports the account-policy denial without creating a login",
   Effect.gen(function* () {
     const integration = yield* Integration.Service
     const grant = yield* Deferred.make<Credential.OAuth>()
-    yield* integration.registerCodexAliasOAuth({
-      adapter: aliasFixture,
+    yield* registerFixtureAliasOAuth(integration, {
       allowsUse: () => Effect.succeed(true),
       native: {
         ...method(() => {}),

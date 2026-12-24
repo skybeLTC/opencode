@@ -20,9 +20,6 @@ export const managedSlot = (native: string) =>
   native === browserMethodID ? browserSlot : native === headlessMethodID ? headlessSlot : undefined
 export const isManagedSlot = (slot: IntegrationMethodID) => slot === browserSlot || slot === headlessSlot
 
-export const acceptsManagedTransport = (request: { readonly baseURL: string; readonly path: string }) =>
-  request.baseURL === baseURL && request.path === responsesPath
-
 export const isMethod = (methodID: IntegrationMethodID) =>
   methodID === browserMethodID || methodID === headlessMethodID
 

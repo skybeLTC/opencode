@@ -645,6 +645,9 @@ export const layer = Layer.effect(
         purpose,
         aliasOrigin,
         catalogCurrent: origin !== undefined && origin.provider === provider,
+        ...(aliasOrigin && origin ? {
+          recheckCatalog: providers.snapshot().pipe(Effect.map((current) => current.records.get(selected.providerID) === origin)),
+        } : {}),
       })
       if (origin && origin.provider !== provider) {
         // An unrelated catalog rebuild need not reject an ordinary request, but do not combine

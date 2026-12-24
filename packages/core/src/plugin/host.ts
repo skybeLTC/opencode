@@ -15,6 +15,7 @@ import { Command } from "../command.js"
 import { Config } from "../config.js"
 import { Credential } from "../credential.js"
 import { Environment } from "../environment/index.js"
+import { Flag } from "../flag.js"
 import { Bus } from "../bus.js"
 import { Integration } from "../integration.js"
 import { codexAliasPolicy } from "../integration/alias-policy.js"
@@ -23,6 +24,7 @@ import { KV } from "../kv.js"
 import { Location } from "../location.js"
 import { LocationServiceMap } from "../location-service-map.js"
 import { Model } from "../model.js"
+import { ModelsDev } from "../models-dev.js"
 import { Mcp } from "../mcp/index.js"
 import { Session } from "../session.js"
 import { InstructionEntry } from "../session/instruction-entry.js"
@@ -42,6 +44,7 @@ import { Generate } from "../generate.js"
 import { Permission } from "../permission.js"
 import { PluginHooks } from "./hooks.js"
 import type { PluginManagedOAuth } from "./managed-oauth.js"
+import { managedOAuthCatalog } from "./managed-oauth-catalog.js"
 import type { Interface } from "../plugin.js"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 
@@ -71,6 +74,8 @@ export const make = Effect.fn("PluginHost.make")(function* (
   const bus = yield* Bus.Service
   const integration = yield* Integration.Service
   const config = yield* Config.Service
+  const flags = yield* Flag.Service
+  const modelsDev = yield* ModelsDev.Service
   const kv = yield* KV.Service
   const mcp = yield* Mcp.Service
   const environment = yield* Environment.Service
@@ -304,7 +309,12 @@ export const make = Effect.fn("PluginHost.make")(function* (
             )
             return policy.pluginAllowed.pipe(Effect.flatMap((allowed) =>
               allowed
-                ? integration.delegateNativeOAuth(declaration, { ...guard, recheck }, policy)
+                ? integration.delegateNativeOAuth(
+                    declaration,
+                    { ...guard, recheck },
+                    policy,
+                    declaration.catalog && managedOAuthCatalog(declaration.integration, declaration.catalog, modelsDev, flags),
+                  ).pipe(Effect.asVoid)
                 : Effect.fail(new Error("Plugin is blocked from delegating native OAuth")),
             ))
           })
@@ -684,6 +694,8 @@ export const requirements = LayerNode.group([
   KV.node,
   Mcp.node,
   Environment.node,
+  Flag.node,
+  ModelsDev.node,
   Location.node,
   Reference.node,
   Rpc.node,

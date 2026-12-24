@@ -83,4 +83,4 @@ exec "$root/bin/opencode" "$@"
 
 入口不整批清除 `OPENCODE_*`；保留操作人選用的診斷開關及 `NODE_EXTRA_CA_CERTS`。已啟動的 managed service 不會因另開一次 CLI 改變自己的環境；saved env 也可能覆寫服務收到的值。**啟動前**先排除指向其他 DB、設定或認證的不明 saved env，不符就不啟動。**啟動後、登入前**確認執行檔、loopback listener、資料庫 FD、服務登記與實際環境相符；不符就不輸入認證。確認兩個所選 OpenAI 訂閱別名可同時登入、各自取得模型回覆後，才將 `~/.local/bin/opencode` 指向 `~/.local/share/opencodeV2/opencode`。使用 `command opencode` 的 Shell alias 可沿用，不需要新增帶環境後綴的日常指令。
 
-持久訂閱別名另需一個相容的 operator-installed managed account adapter，本 repo 不隨 CLI 發布該 adapter。使用獨立取得、已審查的版本，依其 `COMPATIBILITY.md` 確認宿主與 adapter 的提交配對。managed service 的操作人環境需同時設定 `OPENCODE_MANAGED_ACCOUNT_PLUGIN`（已核對的絕對 `.mjs` 路徑）與 `OPENCODE_MANAGED_ACCOUNT_PLUGIN_SHA256`（該檔 SHA-256）；不得從專案設定取得。確認 service 實際收到同一組 pin 且 `plugin.use` 政策允許。未載入時不出現額外的 OAuth 方法、不使用已存別名出站，不以停用政策或改走其他帳號繞過。
+持久訂閱別名另需相容的原生 server plugin，本 repo 不隨 CLI 發布此 plugin。依 plugin 的 `COMPATIBILITY.md` 核對實測配對，再由服務啟動時選取的可信 `OPENCODE_CONFIG` 檔案，在原生 `plugins` 項目設定成品的 `integrity` 和明確的 `authorizeOAuth` 方法清單。只驗成品不等於授權；專案、inline 或遠端設定不能授權。缺少可信授權、成品不符、政策拒絕或 plugin 未成功啟用時，不提供額外 OAuth 方法，也不會以其他帳號替代已存別名。

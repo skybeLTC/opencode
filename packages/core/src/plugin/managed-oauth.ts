@@ -31,7 +31,11 @@ export function make(proof: NonNullable<Generation["oauth"]>, isClosed: () => bo
           typeof input.accountClaim !== "function" || typeof input.allowsRefresh !== "function" ||
           typeof input.acceptsPackage !== "function" || typeof input.accountHeaders !== "function")
           return Effect.fail(new Error("Invalid native OAuth delegation"))
-        pending.push(install({ ...input }, guard))
+        const catalog = input.catalog
+        if (catalog !== undefined && (!catalog || typeof catalog.subscription !== "string" || !catalog.subscription ||
+          typeof catalog.package !== "string" || !catalog.package || typeof catalog.select !== "function"))
+          return Effect.fail(new Error("Invalid native OAuth catalog selection"))
+        pending.push(install({ ...input, ...(catalog ? { catalog: { ...catalog } } : {}) }, guard))
         return Effect.void
       }),
     commit: Effect.gen(function* () {

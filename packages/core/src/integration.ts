@@ -27,7 +27,6 @@ import { State } from "./state.js"
 import { Bus } from "./bus.js"
 import { IntegrationConnection } from "./integration/connection.js"
 import { CodexResponses } from "./integration/codex-responses.js"
-import type { ManagedAccountPlugin } from "./integration/managed-account-plugin.js"
 import { CodexAliasNamespace } from "./integration/codex-alias-namespace.js"
 import { ManagedPolicy } from "./managed-policy.js"
 import { AppProcess } from "@opencode/util/process"
@@ -35,6 +34,7 @@ import { ChildProcess } from "effect/process"
 import { Form } from "./form.js"
 import type { ManagedOAuth } from "@opencode/plugin/managed-oauth"
 import type { PluginManagedOAuth } from "./plugin/managed-oauth.js"
+import type { ManagedModelCatalog } from "./plugin/managed-oauth-catalog.js"
 import { NativeOAuthAdmission } from "./integration/native-oauth-admission.js"
 
 export const ID = Integration.ID
@@ -189,12 +189,14 @@ type CodexAliasOAuth = AliasPolicy & {
   readonly accountClaim: ManagedOAuth["accountClaim"]
   readonly allowsRefresh: (metadata: Readonly<Record<string, unknown>> | undefined) => boolean
   readonly transport: CodexResponses.TransportPolicy
-  readonly guard?: PluginManagedOAuth.Guard
+  readonly guard: PluginManagedOAuth.Guard
+  readonly catalog?: Effect.Effect<ManagedModelCatalog>
 }
 
-type LegacyAliasOAuth = AliasPolicy & {
-  readonly native: OAuthImplementation
-  readonly adapter: ManagedAccountPlugin
+type UsableAlias = {
+  readonly credentialID: Credential.ID
+  readonly catalog?: ManagedModelCatalog
+  readonly current: () => boolean
 }
 
 const openai = ID.make("openai")
@@ -240,18 +242,18 @@ export interface Interface extends State.Transformable<Editor> {
   readonly directory: (options?: { readonly catalog: true }) => Effect.Effect<{
     readonly entries: Info[]
     readonly aliases: ReadonlyMap<ID, Credential.ID>
-    readonly usableAliases: ReadonlyMap<ID, Credential.ID>
+    readonly usableAliases: ReadonlyMap<ID, UsableAlias>
   }>
   /** @internal Built-ins register native OAuth separately from the editor exposed to third-party plugins. */
   readonly registerNativeOAuth: (implementation: OAuthImplementation) => Effect.Effect<State.Registration, never, Scope.Scope>
   readonly nativeOAuth: (integrationID: ID, methodID: MethodID) => Effect.Effect<OAuthImplementation | undefined>
-  /** @internal Registers a scoped alias login backed by a built-in OpenAI OAuth method. Not exposed by PluginHost. */
-  readonly registerCodexAliasOAuth: (registration: LegacyAliasOAuth) => Effect.Effect<State.Registration, never, Scope.Scope>
+  /** @internal Installs a scoped delegation with a guard held by its exact activation. */
   readonly delegateNativeOAuth: (
     input: ManagedOAuth,
     guard: PluginManagedOAuth.Guard,
     policy: AliasPolicy,
-  ) => Effect.Effect<void, AuthorizationError, Scope.Scope>
+    catalog?: Effect.Effect<ManagedModelCatalog>,
+  ) => Effect.Effect<State.Registration, AuthorizationError, Scope.Scope>
   /** @internal Renames one local subscription alias without exchanging or revoking its grant. */
   readonly renameCodexAlias: (input: {
     readonly from: ID
@@ -264,6 +266,7 @@ export interface Interface extends State.Transformable<Editor> {
       readonly purpose?: CodexResponses.Purpose
       readonly aliasOrigin?: Credential.ID
       readonly catalogCurrent: boolean
+      readonly recheckCatalog?: Effect.Effect<boolean>
     },
   ) => Effect.Effect<CodexResponses.Binding | undefined, AuthorizationError>
   readonly connection: {
@@ -594,7 +597,9 @@ const layer = Layer.effect(
         if (!registration) return yield* aliasAuthorization("OpenAI subscription login is not available")
         const implementation = () => registeredAliasMethod(methodID) === registration ? registration.native : undefined
         const active = () => readAlias(providerID).pipe(Effect.map((row) => row?.id === id ? row : undefined))
-        return yield* bindSelectedCodex(providerID, active, selected, implementation, registration, input.purpose)
+        return yield* bindSelectedCodex(
+          providerID, active, selected, implementation, registration, input.purpose, input.recheckCatalog,
+        )
       }
       if (yield* namespace.read(Effect.gen(function* () {
         return (yield* findAlias(providerID)) || (providerID !== input.integrationID && (yield* findAlias(input.integrationID)))
@@ -605,7 +610,7 @@ const layer = Layer.effect(
 
     const activeAliasMethod = (entry: Entry | undefined, slot: MethodID) => {
       const registration = entry?.aliasOAuth.get(slot)
-      if (!registration?.guard) return registration
+      if (!registration) return
       if (registration.guard.current() && entry?.nativeOAuth.get(registration.native.method.id) === registration.native)
         return registration
     }
@@ -621,6 +626,7 @@ const layer = Layer.effect(
       implementation: (methodID: MethodID) => OAuthImplementation | undefined,
        aliasRegistration: CodexAliasOAuth,
       purpose: CodexResponses.Purpose,
+      recheckCatalog?: Effect.Effect<boolean>,
     ) {
       const initial = selected.value
       const unavailable = aliasAuthorization("Bound Codex Responses credential is unavailable")
@@ -633,7 +639,7 @@ const layer = Layer.effect(
         return yield* unavailable
        const policyAccount = ManagedPolicy.account(initial)
        const allowed = policyAccount
-        ? (aliasRegistration.guard?.recheck ?? Effect.succeed(true)).pipe(
+        ? aliasRegistration.guard.recheck.pipe(
             Effect.flatMap((current) => current ? aliasRegistration.allowsUse(owner, policyAccount) : Effect.succeed(false)),
           )
         : Effect.succeed(false)
@@ -652,12 +658,10 @@ const layer = Layer.effect(
                  refresh: (stored) => Effect.gen(function* () {
                       if (!(yield* allowed) || implementation(initial.methodID) !== method ||
                         !aliasRegistration.allowsRefresh(stored.metadata)) return yield* unavailable
-                    const exchange = aliasRegistration.guard
-                      ? refresh(stored).pipe(Effect.provideService(NativeOAuthAdmission, {
-                          check: allowed,
-                          current: () => implementation(initial.methodID) === method,
-                        }))
-                      : refresh(stored)
+                    const exchange = refresh(stored).pipe(Effect.provideService(NativeOAuthAdmission, {
+                      check: allowed,
+                      current: () => implementation(initial.methodID) === method,
+                    }))
                     return yield* exchange.pipe(
                       Effect.flatMap((next) =>
                         sameAccount(next) && next.methodID === initial.methodID
@@ -675,6 +679,7 @@ const layer = Layer.effect(
       const binding = CodexResponses.bind(
          value,
          Effect.gen(function* () {
+            if (recheckCatalog && !(yield* recheckCatalog)) return
             const fence = yield* namespace.dispatchFence
             const latest = yield* active()
             if (latest?.id !== selected.id || latest.integrationID !== owner || !Equal.equals(latest.value, value)) return
@@ -716,12 +721,18 @@ const layer = Layer.effect(
       const saved = Map.groupBy(yield* credentials.all(), (credential) => credential.integrationID)
       const inventory = options?.catalog ? yield* aliasPolicyInventory : undefined
       const aliases = new Map((inventory ?? (yield* aliasList)).map(({ id, integrationID }) => [integrationID, id]))
-      const usableAliases = new Map<ID, Credential.ID>()
+      const usableAliases = new Map<ID, UsableAlias>()
       for (const row of inventory ?? []) {
         const account = ManagedPolicy.account({ metadata: { accountID: row.accountID, orgID: row.orgID } })
         const registration = typeof row.method === "string" ? registeredAliasMethod(MethodID.make(row.method)) : undefined
-        if (account && registration && (yield* registration.allowsUse(row.integrationID, account)))
-          usableAliases.set(row.integrationID, row.id)
+        if (!account || !registration || !(yield* registration.allowsUse(row.integrationID, account))) continue
+        const catalog = registration.catalog ? yield* registration.catalog : undefined
+        const current = () => registeredAliasMethod(registration.native.method.id) === registration
+        if (current()) usableAliases.set(row.integrationID, {
+          credentialID: row.id,
+          catalog,
+          current,
+        })
       }
       const entries = sortedEntries().flatMap((entry) =>
         aliases.has(entry.ref.id) ? [] : [project(entry, resolveConnections(entry, saved.get(entry.ref.id) ?? []))],
@@ -746,7 +757,7 @@ const layer = Layer.effect(
     ) => Effect.gen(function* () {
       if (!registration) return yield* authorize(run())
       const current = () => aliasMethodCurrent(input, registration)
-      const check = (registration.guard?.recheck ?? Effect.succeed(true)).pipe(Effect.map((active) => active && current()))
+      const check = registration.guard.recheck.pipe(Effect.map((active) => active && current()))
       if (!(yield* check)) return yield* aliasAuthorization("OpenAI subscription login is no longer available")
       return yield* authorize(run()).pipe(Effect.provideService(NativeOAuthAdmission, { check, current }))
     })
@@ -1126,19 +1137,7 @@ const layer = Layer.effect(
       registerNativeOAuth: (implementation) => state.transform((editor) => editor.registerNativeOAuth(implementation)),
       nativeOAuth: (integrationID, methodID) =>
         Effect.sync(() => state.get().integrations.get(integrationID)?.nativeOAuth.get(methodID)),
-      registerCodexAliasOAuth: ({ native, adapter, ...policy }) => Effect.suspend(() => {
-        const methodID = CodexResponses.managedSlot(native.method.id)
-        const slot = adapter.methods.find((entry) => entry.native === native.method.id)
-        if (adapter.integrationID !== openai || !slot || slot.slot !== methodID ||
-          !CodexResponses.acceptsManagedTransport(adapter.request))
-          throw new Error("Managed account plugin is not bound to this native method and transport")
-        const registration: CodexAliasOAuth = {
-          ...policy, native, label: slot.label, accountClaim: adapter.grant.accountClaim,
-          allowsRefresh: adapter.grant.allowsRefresh, transport: adapter.request,
-        }
-        return state.transform((editor) => editor.registerCodexAliasOAuth(registration))
-      }),
-      delegateNativeOAuth: Effect.fn("Integration.delegateNativeOAuth")(function* (input, guard, policy) {
+      delegateNativeOAuth: Effect.fn("Integration.delegateNativeOAuth")(function* (input, guard, policy, catalog) {
         const method = MethodID.make(input.method)
         const native = state.get().integrations.get(openai)?.nativeOAuth.get(method)
         if (input.integration !== openai || !native || !CodexResponses.isMethod(method))
@@ -1155,12 +1154,13 @@ const layer = Layer.effect(
           },
           transport: input,
           guard,
+          catalog,
           check: (target, account, operation) => Effect.gen(function* () {
             if (!(yield* guard.recheck)) return yield* aliasAuthorization("OpenAI subscription login is no longer available")
             yield* policy.check(target, account, operation)
           }),
         }
-        yield* state.transform((editor) => editor.registerCodexAliasOAuth(registration))
+        return yield* state.transform((editor) => editor.registerCodexAliasOAuth(registration))
       }),
       renameCodexAlias,
       reload: state.reload,

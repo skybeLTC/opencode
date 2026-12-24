@@ -4,11 +4,8 @@ import { Deferred, Effect, Exit, Schema, Semaphore } from "effect"
 import type { Server } from "node:http"
 import { App } from "../../app.js"
 import { Credential } from "../../credential.js"
-import { Config } from "../../config.js"
 import { Integration } from "../../integration.js"
-import { codexAliasPolicy } from "../../integration/alias-policy.js"
 import { CodexResponses } from "../../integration/codex-responses.js"
-import { installedManagedAccountPlugin } from "../../integration/managed-account-plugin.js"
 import { NativeOAuthAdmission } from "../../integration/native-oauth-admission.js"
 import type { Model } from "../../model.js"
 import { OauthCallbackPage } from "../../oauth/page.js"
@@ -264,24 +261,7 @@ export const OpenAIPlugin = define({
     const openai = Integration.ID.make("openai")
     const methods = codexMethods(ctx.app, openai)
     const integrations = yield* Integration.Service
-    const config = yield* Config.Service
     for (const method of methods) yield* integrations.registerNativeOAuth(method)
-    const extension = yield* installedManagedAccountPlugin(config).pipe(
-      Effect.catch((error) => Effect.logWarning(error.message).pipe(Effect.as(undefined))),
-    )
-    if (extension?.adapter.integrationID === openai) {
-      const { adapter } = extension
-      const policy = codexAliasPolicy(config, extension.entry)
-      for (const method of adapter.methods) {
-        const native = yield* integrations.nativeOAuth(openai, Integration.MethodID.make(method.native))
-        if (!native) continue
-        yield* integrations.registerCodexAliasOAuth({
-          ...policy,
-          adapter,
-          native,
-        })
-      }
-    }
     yield* load()
     // Temporary: the Codex list from models.dev, see openai-subscription-models.ts.
     const plan = yield* OpenAISubscriptionModels.track("openai-codex", ctx.provider.reload())

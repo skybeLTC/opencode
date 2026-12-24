@@ -1,7 +1,7 @@
 import { expect, spyOn } from "bun:test"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { Clock, Deferred, Effect, Fiber, Schedule } from "effect"
+import { Clock, Deferred, Effect, Fiber, Layer, Schedule } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -13,6 +13,8 @@ import { Integration } from "@opencode/core/integration"
 import { CodexResponses } from "@opencode/core/integration/codex-responses"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Model } from "@opencode/core/model"
+import { ModelsDev } from "@opencode/core/models-dev"
 import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -21,7 +23,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { Hash } from "@opencode/util/hash"
 import { tempGlobalLayer } from "../fixture/global"
-import { offlineModels } from "../fixture/models"
+import { codexTextModel } from "../fixture/codex-alias"
 import { tmpdirScoped } from "../fixture/tmpdir"
 import { it } from "../lib/effect"
 
@@ -31,6 +33,12 @@ const openai = Integration.ID.make("openai")
 const account = Integration.ID.make("fixture-delegated-account")
 const pluginID = Plugin.ID.make("fixture.managed-oauth")
 const test = process.platform === "linux" ? it.live : it.live.skip
+const listedModel = Model.ID.make("fixture-listed-model")
+const otherModel = Model.ID.make("fixture-other-model")
+const sourceModels = [
+  { ...codexTextModel(listedModel), variants: [{ id: Model.VariantID.make("fixture"), settings: { reasoningEffort: "high" } }] },
+  codexTextModel(otherModel),
+]
 
 const gates = () => ({
   staged: Promise.withResolvers<void>(),
@@ -51,6 +59,13 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
     const key = Symbol.for(root)
     const a = gates()
     const b = gates()
+    const inventory = (listed: Model.ID): readonly ModelsDev.Snapshot[] => [{
+      info: { ...Provider.Info.empty(Provider.ID.openai), package: "@opencode/ai/providers/openai/responses" },
+      environment: [],
+      models: sourceModels,
+      subscriptions: { fixture: [listed] },
+    }]
+    let catalog = inventory(listedModel)
     yield* Effect.acquireRelease(
       Effect.sync(() => Object.defineProperty(globalThis, key, {
         value: new Map([[first, a], [second, b]]),
@@ -71,6 +86,13 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
           allowsRefresh: () => false,
           acceptsPackage: (id) => id === "@opencode/ai/providers/openai/responses",
           accountHeaders: (id) => ({ "chatgpt-account-id": id }),
+          catalog: {
+            package: "@opencode/ai/providers/openai/responses", subscription: "fixture",
+            select({ models, subscriptionModels }) {
+              models.splice(0, 1)
+              return [...subscriptionModels, "not-in-the-source"]
+            },
+          },
         })
         gate.staged.resolve()
         await gate.finishSetup.promise
@@ -116,12 +138,15 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
       Global.node.replace(tempGlobalLayer),
       Config.node.replace(Config.configured({ file: overlay, system: false })),
       Watcher.node.replace(Watcher.configured({ enabled: false })),
-      offlineModels,
+      ModelsDev.node.replace(Layer.succeed(ModelsDev.Service, {
+        get: () => Effect.sync(() => catalog),
+        refresh: () => Effect.void,
+      })),
     ])
     const held = (directory: string) => Effect.gen(function* () {
       const locations = yield* LocationServiceMap.Service
       return yield* Effect.gen(function* () {
-        return { integration: yield* Integration.Service, plugins: yield* Plugin.Service }
+        return { integration: yield* Integration.Service, plugins: yield* Plugin.Service, models: yield* Model.Service }
       }).pipe(Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory) }))))
     })
     const finish = Effect.sync(() => {
@@ -135,6 +160,7 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
       b,
       first: held(first),
       second: held(second),
+      changeCatalog: Effect.sync(() => { catalog = inventory(otherModel) }),
       writeAuthority,
       writeEntry: (original: boolean) => Effect.promise(() =>
         writeFile(entry, original ? source : `${source}\n// pin changed`, { mode: 0o600 }),
@@ -222,6 +248,13 @@ test("activates a verified delegation after setup and revokes both Locations bef
           metadata: { accountID: "fixture-account" },
         }),
       })
+      const providerID = Provider.ID.make(account)
+      expect((yield* a.models.get(providerID, listedModel))?.variants).toEqual(sourceModels[0]?.variants)
+      expect(yield* b.models.get(providerID, otherModel)).toBeUndefined()
+      expect(yield* b.models.get(providerID, Model.ID.make("not-in-the-source"))).toBeUndefined()
+      yield* scenario.changeCatalog
+      expect(yield* a.models.get(providerID, listedModel)).toBeUndefined()
+      expect((yield* b.models.get(providerID, otherModel))?.id).toBe(otherModel)
       const send = (request: HttpClientRequest.HttpClientRequest) => Effect.sync(() => {
         sends++
         expect(request.headers.authorization).toBe(`Bearer ${secret}`)
@@ -255,6 +288,7 @@ test("activates a verified delegation after setup and revokes both Locations bef
       expect((yield* connect(a.integration).pipe(Effect.flip)).message).toContain("no longer available")
       expect((yield* b.plugins.list()).find((plugin) => plugin.id === pluginID)?.state.status).toBe("active")
       expect(yield* methodAvailable(b.integration)).toBe(false)
+      expect(yield* b.models.get(providerID, otherModel)).toBeUndefined()
       expect((yield* connect(b.integration).pipe(Effect.flip)).message).toContain("not available")
       expect(opens).toBe(2)
       yield* Deferred.succeed(allowDispatch, undefined)

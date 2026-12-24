@@ -98,10 +98,8 @@ function scenario(mode: "success" | "revoked") {
     yield* Effect.gen(function* () {
       yield* Plugin.awaitActivation
       const integrations = yield* Integration.Service
-      const providers = yield* Provider.Service
       const hooks = yield* PluginHooks.Service
-      const registration = yield* registerAliasOAuth(integrations, methodID, () => Effect.die("unexpected refresh"))
-      yield* providers.registerCodexAliasCatalog(() => catalog)
+      const registration = yield* registerAliasOAuth(integrations, methodID, () => Effect.die("unexpected refresh"), catalog)
       yield* Credential.codexAliases.create({
         integrationID,
         label: "Fixture account",

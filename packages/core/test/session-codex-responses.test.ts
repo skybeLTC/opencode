@@ -109,16 +109,14 @@ const services = LayerNode.group([
 
 const fixture = Effect.fnUntraced(function* (methodID: Integration.MethodID, nextAccess = refreshedAccess) {
   const integrations = yield* Integration.Service
-  const providers = yield* Provider.Service
   let refreshes = 0
 
   yield* registerAliasOAuth(integrations, methodID, (value) =>
     Effect.sync(() => {
       refreshes++
       return { ...value, access: nextAccess, expires: value.expires + 60 * 60 * 1000 }
-    }),
+    }), catalog,
   )
-  yield* providers.registerCodexAliasCatalog(() => catalog)
   const grant = Credential.OAuth.make({
     type: "oauth",
     methodID,

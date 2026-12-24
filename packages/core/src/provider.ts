@@ -338,8 +338,6 @@ export interface Snapshot {
 }
 
 export interface Interface extends State.Transformable<Editor> {
-  /** Internal: supplies normalized OpenAI models before ordinary provider or model transforms. */
-  readonly registerCodexAliasCatalog: (read: () => readonly Model.Info[], providerPackage?: string) => ReturnType<State.Transformable<Editor>["transform"]>
   readonly get: (providerID: ID) => Effect.Effect<Info | undefined>
   readonly all: () => Effect.Effect<readonly Info[]>
   readonly available: () => Effect.Effect<readonly Info[]>
@@ -379,9 +377,8 @@ const layer = Layer.effect(
     const state = State.create<
       {
         records: Map<ID, { provider: MutableInfo; models: Definition["models"]; sourceConnection?: IntegrationConnection.Info }>
-        codexModels?: { read: () => readonly Model.Info[]; package: string }
       },
-      Editor & { setCodexAliasCatalog: (read: () => readonly Model.Info[], providerPackage: string) => void }
+      Editor
     >({
       name: "provider",
       initial: () => ({ records: new Map() }),
@@ -412,7 +409,6 @@ const layer = Layer.effect(
           return owned
         }
         return {
-           setCodexAliasCatalog: (read, providerPackage) => { data.codexModels = { read, package: providerPackage } },
           list: () => Array.from(records.values()),
           get: (id) => records.get(id),
           add: (definition) => {
@@ -509,23 +505,31 @@ const layer = Layer.effect(
     const project = namespace.project(catalog, ({ revision, directory }): Snapshot | undefined => {
         // Use the same owner rows to hide ordinary definitions and project connection presence.
         updateReservations(new Set(directory.aliases.keys()))
-        const { records: ordinary, codexModels } = state.get()
+        const { records: ordinary } = state.get()
         // Either fold can disable a plugin that also contributed to the other domain.
         if (revision !== integrations.revision()) return
-         const models = codexModels?.read()
-         const projected = codexModels && models?.length ? Array.from(directory.usableAliases, ([integrationID, credentialID]) => {
+        const nextAliases = new Map<ID, { models: readonly Model.Info[]; definition: Definition }>()
+        const projected = Array.from(directory.usableAliases).flatMap(([integrationID, alias]) => {
+          if (!alias.current()) return []
+          const models = alias.catalog?.models
+          const providerPackage = alias.catalog?.package
+          if (!models?.length || !providerPackage) return []
           const id = ID.make(integrationID)
           const previous = aliasesCached.get(id)
-           if (previous?.models === models && previous.definition.provider.package === codexModels.package &&
-             codexAliasOrigin(previous.definition) === credentialID) return previous.definition
+          if (previous?.models === models && previous.definition.provider.package === providerPackage &&
+            codexAliasOrigin(previous.definition) === alias.credentialID) {
+            nextAliases.set(id, previous)
+            return [previous.definition]
+          }
           const definition: Definition = freeze({
-             provider: { id, integrationID, name: id, activation: "auto", package: codexModels.package },
+            provider: { id, integrationID, name: id, activation: "auto", package: providerPackage },
             models: index(id, models),
           }, true)
-          codexAliasOrigins.set(definition, credentialID)
-          return definition
-        }) : []
-        aliasesCached = new Map(models ? projected.map((definition) => [definition.provider.id, { models, definition }]) : [])
+          codexAliasOrigins.set(definition, alias.credentialID)
+          nextAliases.set(id, { models, definition })
+          return [definition]
+        })
+        aliasesCached = nextAliases
         const byID = new Map(directory.entries.map((integration) => [integration.id, integration]))
         const available = Array.from(ordinary.values()).filter((record) => {
           if (record.provider.activation === "disabled") return false
@@ -582,8 +586,6 @@ const layer = Layer.effect(
       Effect.forkScoped({ startImmediately: true }),
     )
     return Service.of({
-       registerCodexAliasCatalog: (read, providerPackage = "@opencode/ai/providers/openai/responses") =>
-         state.transform((editor) => editor.setCodexAliasCatalog(read, providerPackage)),
       transform: (edit) => refreshReservations.pipe(Effect.andThen(state.transform(edit))),
       reload: () => refreshReservations.pipe(Effect.andThen(state.reload())),
       get: Effect.fn("Provider.get")((id) =>

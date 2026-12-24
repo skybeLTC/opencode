@@ -97,9 +97,8 @@ const fixture = Effect.fnUntraced(function* () {
     Effect.sync(() => {
       refreshes++
       return { ...value, access: "unexpected-refresh" }
-    }),
+    }), catalog,
   )
-  yield* providers.registerCodexAliasCatalog(() => catalog)
   // Start beyond the refresh window; expiry cases advance the clock only inside the send hook.
   const grant = Credential.OAuth.make({
     type: "oauth",

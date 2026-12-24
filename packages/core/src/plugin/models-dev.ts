@@ -2,9 +2,7 @@ import { define } from "@opencode/plugin/effect/plugin"
 import { Integration } from "@opencode/schema/integration"
 import { Effect, Stream } from "effect"
 import { Bus } from "../bus.js"
-import { Config } from "../config.js"
 import { Flag } from "../flag.js"
-import { installedManagedAccountPlugin, type ManagedAccountPlugin } from "../integration/managed-account-plugin.js"
 import { Model } from "../model.js"
 import { ModelsDev } from "../models-dev.js"
 import { Provider } from "../provider.js"
@@ -39,9 +37,6 @@ export const ModelsDevPlugin = define({
     const modelsDev = yield* ModelsDev.Service
     const bus = yield* Bus.Service
     const flags = yield* Flag.Service
-    const config = yield* Config.Service
-    const extension = yield* installedManagedAccountPlugin(config).pipe(Effect.orElseSucceed(() => undefined))
-    const adapter = extension?.adapter
     const get = Effect.suspend(() => {
       const current = flags.current()
       return modelsDev.get(current.recommended_api.enabled, current.model_speeds.enabled)
@@ -49,13 +44,9 @@ export const ModelsDevPlugin = define({
     // Filtering and definition indexes are shared across Locations. Only Model materialization
     // makes mutable copies, after provider configuration and access have been resolved.
     const initial = yield* get
-    const loaded = { data: snapshots(initial), aliases: adapter ? aliasModels(initial, adapter) : [] }
-    if (adapter) {
-      const providers = yield* Provider.Service
-      yield* providers.registerCodexAliasCatalog(() => loaded.aliases, adapter.catalog.package)
-    }
+    let loaded = snapshots(initial)
     yield* ctx.integration.transform((integrations) => {
-      for (const provider of loaded.data) {
+      for (const provider of loaded) {
         if (provider.environment.length === 0) continue
         const integrationID = provider.info.id
         integrations.update(integrationID, (integration) => (integration.name = provider.info.name))
@@ -74,7 +65,7 @@ export const ModelsDevPlugin = define({
       }
     })
     yield* ctx.provider.transform((providers) => {
-      for (const provider of loaded.data) {
+      for (const provider of loaded) {
         providers.add({
           info: { ...provider.info, integrationID: Integration.ID.make(provider.info.id) },
           models: provider.models,
@@ -83,9 +74,8 @@ export const ModelsDevPlugin = define({
     })
     const apply = (data: readonly ModelsDev.Snapshot[]) => {
       const latest = snapshots(data)
-      if (latest === loaded.data) return Effect.void
-      loaded.data = latest
-      if (adapter) loaded.aliases = aliasModels(data, adapter)
+      if (latest === loaded) return Effect.void
+      loaded = latest
       return ctx.integration.reload().pipe(Effect.andThen(ctx.provider.reload()))
     }
     yield* bus.subscribe(ModelsDev.Event.Refreshed).pipe(
@@ -103,13 +93,6 @@ export const ModelsDevPlugin = define({
     yield* get.pipe(Effect.flatMap(apply))
   }),
 })
-
-function aliasModels(data: readonly ModelsDev.Snapshot[], { catalog }: ManagedAccountPlugin) {
-  const source = data.find((provider) => provider.info.id === catalog.providerID)
-  if (!source) return []
-  const ids = source.subscriptions?.[catalog.subscription]
-  return catalog.select(source.models, source.info.package, ids?.length ? new Set(ids) : undefined)
-}
 
 const prepared = new WeakMap<readonly ModelsDev.Snapshot[], readonly ModelsDev.Snapshot[]>()
 
