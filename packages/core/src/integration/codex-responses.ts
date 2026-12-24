@@ -6,9 +6,9 @@ import { FetchAdmission } from "@opencode/util/effect/app-node-platform"
 import { Cause, Context, Effect, Option, Schema, Stream } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import type { Credential } from "../credential.js"
-import type { ManagedAccountPlugin } from "./managed-account-plugin.js"
 
 export const baseURL = "https://chatgpt.com/backend-api/codex"
+const responsesPath = "/responses"
 export type Purpose = "stateless-text" | "session-primary" | "session-generate" | "session-manual-compaction"
 export const browserMethodID = IntegrationMethodID.make("chatgpt-browser")
 export const headlessMethodID = IntegrationMethodID.make("chatgpt-headless")
@@ -20,8 +20,8 @@ export const managedSlot = (native: string) =>
   native === browserMethodID ? browserSlot : native === headlessMethodID ? headlessSlot : undefined
 export const isManagedSlot = (slot: IntegrationMethodID) => slot === browserSlot || slot === headlessSlot
 
-export const acceptsManagedTransport = (request: ManagedAccountPlugin["request"]) =>
-  request.baseURL === baseURL && request.path === "/responses"
+export const acceptsManagedTransport = (request: { readonly baseURL: string; readonly path: string }) =>
+  request.baseURL === baseURL && request.path === responsesPath
 
 export const isMethod = (methodID: IntegrationMethodID) =>
   methodID === browserMethodID || methodID === headlessMethodID
@@ -69,9 +69,14 @@ const requestHeaders = new Set([
   "x-opencode-session",
 ])
 
+export interface TransportPolicy {
+  readonly acceptsPackage: (id: string | undefined) => boolean
+  readonly accountHeaders: (account: string) => Readonly<Record<string, string>>
+}
+
 export interface Binding extends Attempt {
   readonly baseURL: string
-  readonly acceptsPackage: ManagedAccountPlugin["request"]["acceptsPackage"]
+  readonly acceptsPackage: TransportPolicy["acceptsPackage"]
   readonly newAttempt: (classifyOverflow: boolean) => Attempt
 }
 
@@ -83,14 +88,14 @@ interface Attempt {
 export function bind(
   value: Credential.OAuth,
   admission: Effect.Effect<(() => boolean) | undefined>,
-  transport: ManagedAccountPlugin["request"],
+  transport: TransportPolicy,
   classifyOverflow: boolean,
 ): Binding | undefined {
   const account = value.metadata?.accountID
   // Reject malformed stored header values without letting the HTTP client echo them in an error.
   if (typeof account !== "string" || !account || /[^A-Za-z0-9_-]/.test(account)) return
   if (!value.access || /[^A-Za-z0-9._~+/=-]/.test(value.access)) return
-  const endpoint = `${transport.baseURL}${transport.path}`
+  const endpoint = `${baseURL}${responsesPath}`
   const providerHeaders = transport.accountHeaders(account)
   if (providerHeaders["chatgpt-account-id"] !== account ||
       Object.keys(providerHeaders).some((name) => name !== "originator" && name !== "chatgpt-account-id")) return
@@ -180,7 +185,7 @@ export function bind(
         )
       })
   }
-  return { baseURL: transport.baseURL, acceptsPackage: transport.acceptsPackage, ...newAttempt(classifyOverflow), newAttempt }
+  return { baseURL, acceptsPackage: transport.acceptsPackage, ...newAttempt(classifyOverflow), newAttempt }
 }
 
 const decodeFrame = Schema.decodeUnknownOption(

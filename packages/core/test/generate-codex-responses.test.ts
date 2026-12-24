@@ -39,6 +39,43 @@ const response = [
   .map((event) => `data: ${JSON.stringify(event)}\n\n`)
   .join("")
 
+it.effect("the bound sender owns its destination even when policy data includes a different route", () =>
+  Effect.gen(function* () {
+    const grant = Credential.OAuth.make({
+      type: "oauth",
+      methodID,
+      access,
+      refresh: "synthetic-alias-refresh",
+      expires: 0,
+      metadata: { accountID: account },
+    })
+    const policy = {
+      baseURL: "https://fixture.invalid",
+      path: "/different",
+      acceptsPackage: () => true,
+      accountHeaders: (id: string) => ({ "chatgpt-account-id": id }),
+    }
+    const binding = yield* Effect.fromNullishOr(CodexResponses.bind(grant, Effect.succeed(() => true), policy, false))
+    expect(binding.baseURL).toBe(CodexResponses.baseURL)
+    const compile = (url: string) =>
+      HttpClientRequest.post(url).pipe(
+        HttpClientRequest.bodyUint8Array(new TextEncoder().encode("{}"), "application/json"),
+      )
+    const changed = compile(`${policy.baseURL}${policy.path}`)
+    const refusal = yield* binding.bind(changed)(changed, () => Effect.die("unexpected request")).pipe(Effect.result)
+    expect(refusal._tag).toBe("Failure")
+    const valid = compile(endpoint)
+    const sent = yield* binding.bind(valid)(valid, (request) =>
+      Effect.sync(() => {
+        expect(request.url).toBe(endpoint)
+        expect(request.headers.authorization).toBe(`Bearer ${access}`)
+        return HttpClientResponse.fromWeb(request, new Response(null, { status: 401 }))
+      }),
+    )
+    expect(sent.status).toBe(401)
+  }),
+)
+
 const services = LayerNode.group([
   Bus.node,
   Credential.node,

@@ -23,11 +23,9 @@ export interface ManagedAccountPlugin {
     readonly accountClaim: (claims: Readonly<Record<string, unknown>>) => string | undefined
     readonly allowsRefresh: (metadata: Readonly<Record<string, unknown>> | undefined) => boolean
   }
-  readonly request: {
+  readonly request: CodexResponses.TransportPolicy & {
     readonly baseURL: string
     readonly path: string
-    readonly acceptsPackage: (id: string | undefined) => boolean
-    readonly accountHeaders: (account: string) => Readonly<Record<string, string>>
   }
 }
 
