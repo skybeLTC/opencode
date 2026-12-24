@@ -50,6 +50,26 @@ function method(onAuthorize: () => void, expiresAt?: number): Integration.OAuthI
 const connect = (integration: Integration.Interface, providerID: string = target) =>
   integration.oauth.connect({ integrationID, methodID, answer: { providerID } })
 
+it.effect("keeps host-native OAuth provenance separate from ordinary methods with the same ID", () =>
+  Effect.gen(function* () {
+    const integration = yield* Integration.Service
+    const id = CodexResponses.headlessMethodID
+    const builtin = method(() => {})
+    const ordinary = { ...builtin, method: { ...builtin.method, label: "Ordinary override" } }
+    yield* integration.transform((editor) => editor.method.update(ordinary))
+    expect(yield* integration.nativeOAuth(integrationID, id)).toBeUndefined()
+
+    const registration = yield* integration.registerNativeOAuth(builtin)
+    yield* integration.transform((editor) => editor.method.update(ordinary))
+    expect((yield* integration.get(integrationID))?.methods).toEqual([ordinary.method])
+    expect(yield* integration.nativeOAuth(integrationID, id)).toBe(builtin)
+
+    yield* registration.dispose
+    expect(yield* integration.nativeOAuth(integrationID, id)).toBeUndefined()
+    expect((yield* integration.get(integrationID))?.methods).toEqual([ordinary.method])
+  }),
+)
+
 it.effect("allows an ordinary OpenAI OAuth method with an unrelated alias suffix", () =>
   Effect.gen(function* () {
     const integration = yield* Integration.Service

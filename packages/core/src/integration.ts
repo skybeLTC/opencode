@@ -160,6 +160,7 @@ type Entry = {
   ref: Types.DeepMutable<Ref>
   methods: Method[]
   implementations: Map<MethodID, OAuthImplementation>
+  nativeOAuth: Map<MethodID, OAuthImplementation>
   aliasOAuth: Map<MethodID, CodexAliasOAuth>
 }
 
@@ -207,7 +208,10 @@ export type Editor = {
   }
 }
 
-type RegistryEditor = Editor & { registerCodexAliasOAuth: (registration: CodexAliasOAuth) => void }
+type RegistryEditor = Editor & {
+  registerNativeOAuth: (implementation: OAuthImplementation) => void
+  registerCodexAliasOAuth: (registration: CodexAliasOAuth) => void
+}
 
 export interface Interface extends State.Transformable<Editor> {
   /** Revision of integration definitions; credential values remain owned by Credential. */
@@ -223,6 +227,9 @@ export interface Interface extends State.Transformable<Editor> {
     readonly aliases: ReadonlyMap<ID, Credential.ID>
     readonly usableAliases: ReadonlyMap<ID, Credential.ID>
   }>
+  /** @internal Built-ins register native OAuth separately from the editor exposed to third-party plugins. */
+  readonly registerNativeOAuth: (implementation: OAuthImplementation) => Effect.Effect<State.Registration, never, Scope.Scope>
+  readonly nativeOAuth: (integrationID: ID, methodID: MethodID) => Effect.Effect<OAuthImplementation | undefined>
   /** @internal Registers a scoped alias login backed by a built-in OpenAI OAuth method. Not exposed by PluginHost. */
   readonly registerCodexAliasOAuth: (registration: CodexAliasOAuth) => Effect.Effect<State.Registration, never, Scope.Scope>
   /** @internal Renames one local subscription alias without exchanging or revoking its grant. */
@@ -398,6 +405,7 @@ const layer = Layer.effect(
             ref: { id, name: id },
             methods: [],
             implementations: new Map(),
+            nativeOAuth: new Map(),
             aliasOAuth: new Map(),
           }
           if (!editor.integrations.has(id)) editor.integrations.set(id, current)
@@ -412,6 +420,14 @@ const layer = Layer.effect(
             current.ref.id = id
           },
           remove: (id) => editor.integrations.delete(id),
+          registerNativeOAuth: (implementation) => {
+            const current = ensure(implementation.integrationID)
+            const id = implementation.method.id
+            if (isManagedMethod(implementation.integrationID, id) || current.nativeOAuth.has(id))
+              throw new Error("Invalid or duplicate native OAuth method")
+            current.nativeOAuth.set(id, implementation)
+            updateMethod(implementation)
+          },
           registerCodexAliasOAuth: (registration) => {
             const methodID = CodexResponses.managedSlot(registration.native.method.id)
             const slot = registration.adapter.methods.find((entry) => entry.native === registration.native.method.id)
@@ -432,17 +448,7 @@ const layer = Layer.effect(
           },
           method: {
             list: (integrationID) => editor.integrations.get(integrationID)?.methods ?? [],
-            update: (implementation) => {
-              if ("id" in implementation.method && isManagedMethod(implementation.integrationID, implementation.method.id))
-                return
-              const current = ensure(implementation.integrationID)
-              const index = current.methods.findIndex((method) => sameMethod(method, implementation.method))
-              if (index === -1) current.methods.push(implementation.method)
-              else current.methods[index] = implementation.method
-              if ("authorize" in implementation) {
-                current.implementations.set(implementation.method.id, implementation)
-              }
-            },
+            update: updateMethod,
             remove: (integrationID, method) => {
               if ("id" in method && isManagedMethod(integrationID, method.id)) return
               const current = editor.integrations.get(integrationID)
@@ -452,6 +458,16 @@ const layer = Layer.effect(
               if (method.type === "oauth") current.implementations.delete(method.id)
             },
           },
+        }
+
+        function updateMethod(implementation: Implementation) {
+          if ("id" in implementation.method && isManagedMethod(implementation.integrationID, implementation.method.id))
+            return
+          const current = ensure(implementation.integrationID)
+          const index = current.methods.findIndex((method) => sameMethod(method, implementation.method))
+          if (index === -1) current.methods.push(implementation.method)
+          else current.methods[index] = implementation.method
+          if ("authorize" in implementation) current.implementations.set(implementation.method.id, implementation)
         }
       },
       notify: State.changes(
@@ -1056,6 +1072,9 @@ const layer = Layer.effect(
 
     return Service.of({
       transform: state.transform,
+      registerNativeOAuth: (implementation) => state.transform((editor) => editor.registerNativeOAuth(implementation)),
+      nativeOAuth: (integrationID, methodID) =>
+        Effect.sync(() => state.get().integrations.get(integrationID)?.nativeOAuth.get(methodID)),
       registerCodexAliasOAuth: (registration) => state.transform((editor) => editor.registerCodexAliasOAuth(registration)),
       renameCodexAlias,
       reload: state.reload,

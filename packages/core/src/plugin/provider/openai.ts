@@ -1,4 +1,3 @@
-import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/effect/integration"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionRequest } from "@opencode/plugin/effect/session"
 import { Deferred, Effect, Exit, Schema, Semaphore } from "effect"
@@ -107,7 +106,7 @@ const browser = (app: App.Info, integrationID: Integration.ID) =>
         }
       }),
     refresh: (value) => refresh(browserMethodID, value, app),
-  }) satisfies IntegrationOAuthMethodRegistration
+  }) satisfies Integration.OAuthImplementation
 
 function listen(server: Server) {
   return bind(server, callbackPort).pipe(
@@ -228,7 +227,7 @@ const headless = (app: App.Info, integrationID: Integration.ID) =>
         }
       }),
     refresh: (value) => refresh(headlessMethodID, value, app),
-  }) satisfies IntegrationOAuthMethodRegistration
+  }) satisfies Integration.OAuthImplementation
 
 const codexMethods = (app: App.Info, integrationID: Integration.ID) => [
   browser(app, integrationID),
@@ -305,9 +304,7 @@ export const OpenAIPlugin = define({
     const methods = codexMethods(ctx.app, openai)
     const integrations = yield* Integration.Service
     const config = yield* Config.Service
-    yield* ctx.integration.transform((editor) => {
-      for (const method of methods) editor.method.update(method)
-    })
+    for (const method of methods) yield* integrations.registerNativeOAuth(method)
     const extension = yield* installedManagedAccountPlugin(config).pipe(
       Effect.catch((error) => Effect.logWarning(error.message).pipe(Effect.as(undefined))),
     )
@@ -315,7 +312,7 @@ export const OpenAIPlugin = define({
       const { adapter } = extension
       const policy = codexAliasPolicy(config, extension.entry)
       for (const method of adapter.methods) {
-        const native = methods.find((candidate) => candidate.method.id === method.native)
+        const native = yield* integrations.nativeOAuth(openai, Integration.MethodID.make(method.native))
         if (!native) continue
         yield* integrations.registerCodexAliasOAuth({
           ...policy,
