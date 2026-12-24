@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { Clock, Deferred, Effect, Exit, Scope } from "effect"
+import { Clock, Deferred, Effect, Exit, Fiber, Scope } from "effect"
 import { TestClock } from "effect/testing"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -232,9 +232,20 @@ it.effect("failed, cancelled and removed OAuth registrations cannot create an al
   Effect.gen(function* () {
     const integration = yield* Integration.Service
     const registrationScope = yield* Scope.fork(yield* Scope.Scope)
+    let exchanges = 0
+    const native = method(() => {})
     yield* integration.registerCodexAliasOAuth({
       adapter: aliasFixture,
-      native: method(() => {}),
+      native: {
+        ...native,
+        authorize: (answer) => native.authorize(answer).pipe(Effect.map((authorization) =>
+          authorization.mode === "code"
+            ? { ...authorization, callback: (code) => Effect.sync(() => exchanges++).pipe(
+                Effect.andThen(authorization.callback(code)),
+              ) }
+            : authorization,
+        )),
+      },
       allowsUse: () => Effect.succeed(true),
       check: () => Effect.void,
     }).pipe(Scope.provide(registrationScope))
@@ -251,6 +262,31 @@ it.effect("failed, cancelled and removed OAuth registrations cannot create an al
     yield* Scope.close(registrationScope, Exit.void)
     expect(yield* integration.oauth.complete({ ...removed, code: "ok" }).pipe(Effect.flip))
       .toBeInstanceOf(Integration.AuthorizationError)
+    expect(exchanges).toBe(1)
+    expect(yield* Credential.codexAliases.list()).toEqual([])
+  }),
+)
+
+it.effect("does not begin a native login if its alias registration retired during authorization checks", () =>
+  Effect.gen(function* () {
+    const integration = yield* Integration.Service
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const registration = yield* integration.registerCodexAliasOAuth({
+      adapter: aliasFixture,
+      native: method(() => { throw new Error("Retired native authorization ran") }),
+      allowsUse: () => Effect.succeed(true),
+      check: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    })
+    const connecting = yield* connect(integration).pipe(Effect.result, Effect.forkScoped({ startImmediately: true }))
+    yield* Deferred.await(entered)
+    yield* registration.dispose
+    yield* Deferred.succeed(release, undefined)
+    const result = yield* Fiber.join(connecting)
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { message: "OpenAI subscription login is no longer available" },
+    })
     expect(yield* Credential.codexAliases.list()).toEqual([])
   }),
 )

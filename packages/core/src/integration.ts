@@ -704,6 +704,19 @@ const layer = Layer.effect(
     const authorize = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(Effect.mapError((cause) => new AuthorizationError({ cause })))
 
+    const aliasMethodCurrent = (input: Pick<PendingAttempt, "integrationID" | "methodID">, registration: CodexAliasOAuth) =>
+      state.get().integrations.get(input.integrationID)?.aliasOAuth.get(input.methodID) === registration
+
+    const authorizeCurrent = <A, E, R>(
+      input: Pick<PendingAttempt, "integrationID" | "methodID">,
+      registration: CodexAliasOAuth | undefined,
+      run: () => Effect.Effect<A, E, R>,
+    ) => Effect.suspend(() =>
+      registration && !aliasMethodCurrent(input, registration)
+        ? Effect.fail(aliasAuthorization("OpenAI subscription login is no longer available"))
+        : authorize(run()),
+    )
+
     const renameCodexAlias = Effect.fn("Integration.renameCodexAlias")(function* (
       input: Parameters<Interface["renameCodexAlias"]>[0],
     ) {
@@ -821,7 +834,7 @@ const layer = Layer.effect(
         { integrationID: alias.target, label: alias.target, value },
         admitAlias(
           alias.target,
-          () => state.get().integrations.get(attempt.integrationID)?.aliasOAuth.get(attempt.methodID) === alias.registration,
+          () => aliasMethodCurrent(attempt, alias.registration),
           alias.registration.check(alias.target, account, "login"),
         ),
       ).pipe(
@@ -963,7 +976,7 @@ const layer = Layer.effect(
          yield* registration.check(target, undefined, "login")
       }
        const attemptScope = yield* Scope.fork(scope)
-      const authorization = yield* authorize(method.authorize(registration ? {} : answer)).pipe(
+      const authorization = yield* authorizeCurrent(input, registration, () => method.authorize(registration ? {} : answer)).pipe(
         Scope.provide(attemptScope),
         Effect.onExit((exit) => (Exit.isFailure(exit) ? Scope.close(attemptScope, exit) : Effect.void)),
       )
@@ -986,7 +999,10 @@ const layer = Layer.effect(
       )
       wakeOAuth()
       if (authorization.mode === "auto") {
-        yield* authorization.callback.pipe(
+        const callback = registration
+          ? authorizeCurrent(input, registration, () => authorization.callback)
+          : authorization.callback
+        yield* callback.pipe(
           Effect.exit,
           Effect.flatMap((exit) => settle(id, exit)),
           Effect.forkIn(attemptScope, { startImmediately: true }),
@@ -1230,18 +1246,21 @@ const layer = Layer.effect(
           if (!attempt) return yield* new AttemptNotFoundError(input)
           if (attempt.status !== "pending") return
           // The attempt still settles through its callback; clients keep polling status for the result.
-          if (attempt.authorization.mode === "auto" && attempt.authorization.submit && input.code !== undefined)
-            return yield* authorize(attempt.authorization.submit(input.code))
+          if (attempt.authorization.mode === "auto" && attempt.authorization.submit && input.code !== undefined) {
+            const submit = attempt.authorization.submit
+            const code = input.code
+            return yield* authorizeCurrent(attempt, attempt.alias?.registration, () => submit(code))
+          }
           if (attempt.authorization.mode === "code" && input.code === undefined) {
             return yield* new CodeRequiredError({ attemptID: input.attemptID })
           }
           if (attempt.completing)
             return yield* Effect.die(new Error(`OAuth attempt already completing: ${input.attemptID}`))
-          const callback =
+          const callback = () =>
             attempt.authorization.mode === "auto"
               ? attempt.authorization.callback
               : attempt.authorization.callback(input.code as string)
-          const exit = yield* authorize(callback).pipe(Effect.exit)
+          const exit = yield* authorizeCurrent(attempt, attempt.alias?.registration, callback).pipe(Effect.exit)
           yield* settle(input.attemptID, exit)
           if (Exit.isFailure(exit)) yield* exit
         }),
