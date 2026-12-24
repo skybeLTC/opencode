@@ -2719,7 +2719,15 @@ export type ConfigEntry =
             | { path: string; description?: string; hidden?: boolean }
         }
         websearch?: false | { provider: "random" | WebSearchID }
-        plugins?: Array<string | { package: string; options?: { [x: string]: JsonValue } }>
+        plugins?: Array<
+          | string
+          | {
+              package: string
+              options?: { [x: string]: JsonValue }
+              integrity?: string
+              authorizeOAuth?: Array<{ integration: string; method: string }>
+            }
+        >
         worktree?: ConfigWorktree
         warming?: boolean | { prompt?: string; interval?: "auto" | (string & {}); duration?: string }
         providers?: {

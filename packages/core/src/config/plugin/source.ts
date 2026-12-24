@@ -1,7 +1,7 @@
 export * as ConfigPluginSource from "./source.js"
 
 import { Directory, Document, type Entry } from "@opencode/schema/config"
-import { ConfigPlugin } from "@opencode/schema/config/plugin"
+import type { ConfigPlugin } from "@opencode/schema/config/plugin"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Host } from "@opencode/plugin/host"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -13,12 +13,15 @@ import { Watcher } from "../../filesystem/watcher.js"
 import { Location } from "../../location.js"
 import { PluginSourceDirectory } from "../../plugin/source-directory.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
+import { ConfigPluginAuthorization } from "./authorization.js"
 
 export type Operation =
   | {
       readonly type: "add"
       readonly target: string
       readonly options: Record<string, unknown>
+      readonly integrity?: string
+      readonly authorizedOAuth?: readonly ConfigPlugin.OAuthMethod[]
       readonly mtime?: number
     }
   | {
@@ -76,7 +79,7 @@ export const layer = Layer.effect(
     return Service.of({
       operations: Effect.fn("ConfigPluginSource.operations")(function* () {
         const entries = yield* config.entries()
-        const operations = yield* scan(fs, location, entries)
+        const operations = yield* scan(fs, location, entries, config.literalPluginAuthorizations)
         yield* watchConfiguredSources(entries, operations)
         return operations
       }),
@@ -116,7 +119,12 @@ export const empty = makeLocationNode({
 
 function parse(input: ConfigPlugin.Plugin): Operation {
   if (typeof input !== "string") {
-    return { type: "add", target: input.package, options: input.options ?? {} }
+    return {
+      type: "add",
+      target: input.package,
+      options: input.options ?? {},
+      ...(input.integrity === undefined ? {} : { integrity: input.integrity }),
+    }
   }
   if (!input.startsWith("-")) return { type: "add", target: input, options: {} }
   if (input.length === 1) throw new Error("Plugin remove operation requires a target")
@@ -127,6 +135,7 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
   fs: FSUtil.Interface,
   location: Location.Interface,
   entries: readonly Entry[],
+  literal: Config.Interface["literalPluginAuthorizations"],
 ) {
   const discovered = yield* Effect.forEach(
     entries.filter((entry): entry is Directory => entry.type === "directory"),
@@ -138,7 +147,8 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
   const configured = entries
     .filter((entry): entry is Document => entry.type === "document")
     .flatMap((entry) =>
-      (entry.info.plugins ?? []).map(parse).map((operation) => {
+      (entry.info.plugins ?? []).map((configured) => {
+        const operation = parse(configured)
         if (operation.type === "remove") return operation
         const directory = entry.path ? path.dirname(entry.path) : location.directory
         const target = operation.target.startsWith("file://")
@@ -146,12 +156,14 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
           : operation.target.startsWith("./") || operation.target.startsWith("../")
             ? path.resolve(directory, operation.target)
             : operation.target
-        return { ...operation, target }
+        const authorizedOAuth = ConfigPluginAuthorization.methods(literal?.(entry) ?? [], configured)
+        return { ...operation, target, ...(authorizedOAuth === undefined ? {} : { authorizedOAuth }) }
       }),
     )
   const resolved = yield* Effect.forEach(configured, (operation) =>
     Effect.gen(function* () {
       if (operation.type === "remove" || !path.isAbsolute(operation.target)) return Option.some(operation)
+      if (operation.integrity !== undefined) return Option.some(operation)
       if (yield* fs.isFile(operation.target)) {
         yield* Effect.logWarning("configured plugin path must be a directory", { target: operation.target })
         return Option.none<Operation>()
@@ -160,9 +172,12 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
     }),
   ).pipe(Effect.map((operations) => operations.flatMap(Option.toArray)))
   // Explicit config is applied last so it can remove auto-discovered packages.
-  return yield* Effect.forEach([...discovered, ...resolved], (operation) =>
+  const operations = yield* pinnedDeclarations(fs, [...discovered, ...resolved])
+  return yield* Effect.forEach(operations, (operation) =>
     Effect.gen(function* () {
       if (operation.type === "remove" || !path.isAbsolute(operation.target)) return [operation]
+      // Resolve pinned packages inside the loader's per-plugin failure boundary.
+      if (operation.integrity !== undefined) return [operation]
       if (!(yield* fs.existsSafe(operation.target))) return [operation]
       const directory = yield* fs.isDir(operation.target)
       const entrypoints: Host.Entrypoints = directory
@@ -192,4 +207,25 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
       return [{ ...operation, mtime: Math.max(...times) }]
     }),
   ).pipe(Effect.map((operations) => operations.flat()))
+})
+
+const pinnedDeclarations = Effect.fnUntraced(function* (fs: FSUtil.Interface, operations: readonly Operation[]) {
+  const pinned = operations.filter((entry) => entry.type === "add" && entry.integrity !== undefined)
+  if (pinned.length === 0) return operations
+  const absolute = (operation: Operation) => operation.type === "add" && path.isAbsolute(operation.target)
+  const targets = new Map<string, string>()
+  for (const entry of operations) {
+    if (absolute(entry) && !targets.has(entry.target)) {
+      // A broken path still needs to reach the per-plugin loader so it can retire the previous revision.
+      const target = yield* fs.resolve(entry.target).pipe(Effect.catchDefect(() => Effect.succeed(path.resolve(entry.target))))
+      targets.set(entry.target, target)
+    }
+  }
+  const latest = new Map(pinned.filter(absolute).map((entry) => [targets.get(entry.target), entry]))
+  return operations.filter((entry) => {
+    if (!absolute(entry)) return true
+    const pin = latest.get(targets.get(entry.target))
+    // A declaration without an integrity check cannot load the same directory first through discovery or an alias.
+    return !pin || pin === entry
+  })
 })

@@ -93,6 +93,11 @@ const layer = Layer.effect(
         Effect.exit,
       )
       if (activation.failure || Exit.isSuccess(exit)) return { activation } as const
+      // Stack traces from a data URL can contain the complete plugin source.
+      if (plugin.failClosed) {
+        yield* Effect.logWarning("pinned server plugin setup failed", { "plugin.id": plugin.id })
+        return { error: "Pinned server plugin setup failed" } as const
+      }
       yield* Effect.logWarning("failed to load plugin", {
         "plugin.id": plugin.id,
         cause: exit.cause,
@@ -148,7 +153,7 @@ const layer = Layer.effect(
                         // finalizer must not abort the swap, or they stay unregistered until the next reload.
                         yield* Scope.close(slot.activation.scope, Exit.void).pipe(
                           Effect.catchCause((cause) =>
-                            Effect.logError("failed to clean up plugin", { "plugin.id": id, cause }),
+                            Effect.logError("failed to clean up plugin", { "plugin.id": id, ...pluginCause(slot.plugin, cause) }),
                           ),
                         )
                       }),
@@ -172,7 +177,7 @@ const layer = Layer.effect(
                     active.set(definition.id, { plugin: definition, error: result.error })
 
                     const fallback = slot?.activation
-                    if (!fallback || fallback.failure) continue
+                    if (!fallback || fallback.failure || fallback.plugin.failClosed || definition.failClosed) continue
                     const restored = yield* load(fallback.plugin)
                     if (restored.activation !== undefined) {
                       active.set(definition.id, {
@@ -204,7 +209,7 @@ const layer = Layer.effect(
             "plugin.id": item.plugin.id,
             state: item.failure.state,
             ref: item.ref,
-            cause: Cause.die(item.failure.cause),
+            ...pluginCause(item.plugin, Cause.die(item.failure.cause)),
           })
           yield* lock.withPermit(
             Effect.gen(function* () {
@@ -218,7 +223,7 @@ const layer = Layer.effect(
                 yield* Effect.logWarning("failed to refresh state after disabling plugin", {
                   "plugin.id": item.plugin.id,
                   ref: item.ref,
-                  cause: refreshed.cause,
+                  ...pluginCause(item.plugin, refreshed.cause),
                 })
             }),
           )
@@ -231,7 +236,7 @@ const layer = Layer.effect(
                 Effect.logWarning("failed to clean up disabled plugin", {
                   "plugin.id": item.plugin.id,
                   ref: item.ref,
-                  cause,
+                  ...pluginCause(item.plugin, cause),
                 }),
               ),
               Effect.forkScoped({ startImmediately: true }),
@@ -243,7 +248,7 @@ const layer = Layer.effect(
               Effect.logError("failed to report disabled plugin", {
                 "plugin.id": item.plugin.id,
                 ref: item.ref,
-                cause,
+                ...pluginCause(item.plugin, cause),
               }),
           ),
           Effect.ensuring(item.release),
@@ -275,6 +280,11 @@ const layer = Layer.effect(
     })
   }),
 )
+
+function pluginCause(plugin: Generation, cause: Cause.Cause<unknown>) {
+  // Even later transforms or finalizers can have stack frames that contain the source data URL.
+  return plugin.failClosed ? {} : { cause }
+}
 
 // `plugin` is the requested definition; `activation` is its last activation, which may have
 // failed or be an older fallback while the requested revision keeps failing setup.

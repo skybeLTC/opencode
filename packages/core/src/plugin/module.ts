@@ -8,7 +8,7 @@ import { Hash } from "@opencode/util/hash"
 import { Npm } from "@opencode/util/npm"
 import { Deferred, Effect, FiberSet, PubSub, Schema, Stream } from "effect"
 import path from "path"
-import { readFile, stat } from "node:fs/promises"
+import { readFile, realpath, stat } from "node:fs/promises"
 import { fileURLToPath, pathToFileURL } from "url"
 import type { ConfigPluginSource } from "../config/plugin/source.js"
 import type { Generation } from "../plugin.js"
@@ -105,6 +105,9 @@ const load = Effect.fn("PluginModule.load")(function* (
   options?: { readonly install?: boolean },
 ) {
   const local = path.isAbsolute(operation.target)
+  const integrity = operation.integrity
+  if (integrity !== undefined && (!local || !/^sha256:[0-9a-f]{64}$/.test(integrity)))
+    return yield* new LoadError({ message: "Plugin integrity requires a local package and a sha256 digest" })
   const npm = yield* Npm.Service
   const installed = local
     ? undefined
@@ -113,11 +116,25 @@ const load = Effect.fn("PluginModule.load")(function* (
       : yield* npm.add(operation.target)
   // Legacy auto-discovery still admits standalone server sources. Configured
   // local plugins always arrive here as directories.
+  const standalone = local && (yield* Effect.promise(() => stat(operation.target))).isFile()
   const entrypoints: Host.Entrypoints =
-    local && (yield* Effect.promise(() => stat(operation.target))).isFile()
+    standalone
       ? { server: pathToFileURL(operation.target).href }
       : yield* Effect.sync(() => Host.resolve(installed ?? { directory: operation.target }))
   const entrypoint = entrypoints.server
+  if (integrity !== undefined) {
+    if (
+      standalone || !entrypoint || path.extname(fileURLToPath(entrypoint)) !== ".mjs" ||
+      entrypoints.tui || entrypoints.rpc || entrypoints.gui
+    )
+      return yield* new LoadError({ message: "Plugin integrity requires a server-only .mjs package entry" })
+    const [root, file] = yield* Effect.promise(() => Promise.all([
+      realpath(operation.target), realpath(fileURLToPath(entrypoint)),
+    ]))
+    const relative = path.relative(root, file)
+    if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep))
+      return yield* new LoadError({ message: "Pinned server entry must be inside its package directory" })
+  }
   // A TUI-only package is not the server's to list; the TUI loads it from its own config.
   const found = entrypoint || entrypoints.gui
   if (!local && options?.install === false && !found) return { pending: true as const }
@@ -126,7 +143,7 @@ const load = Effect.fn("PluginModule.load")(function* (
   // A package with only a GUI part (and maybe a TUI part) has nothing to run here: its id is its package name, and its
   // other parts load from this listing.
   const server = entrypoint
-    ? yield* loadServer(entrypoint, local ? sources : undefined, installed?.revision)
+    ? yield* loadServer(entrypoint, local ? sources : undefined, installed?.revision, integrity, watch)
     : undefined
   const plugin = server?.plugin ?? {
     id: Host.packageID(installed ?? { directory: operation.target }),
@@ -160,6 +177,10 @@ const load = Effect.fn("PluginModule.load")(function* (
       ? { file: entrypoints.gui, revision: Hash.sha256(JSON.stringify([revision, bundle])), options: guiOptions }
       : undefined,
     revision,
+    ...(integrity === undefined ? {} : { failClosed: true }),
+    ...(server && integrity !== undefined && operation.authorizedOAuth
+      ? { authorizedOAuth: operation.authorizedOAuth }
+      : {}),
     source: source(operation.target, installed?.version),
     effect: (host) => plugin.effect({ ...host, options: operation.options }),
   } satisfies Generation
@@ -169,10 +190,14 @@ const loadServer = Effect.fn("PluginModule.loadServer")(function* (
   entrypoint: string,
   sources: ReturnType<typeof createPluginSources> | undefined,
   revision: string | undefined,
+  integrity: string | undefined,
+  watch: (file: string) => Effect.Effect<void>,
 ) {
-  const loaded = yield* Effect.promise(() =>
-    sources ? sources.read(entrypoint) : Host.load(entrypoint).then((module) => ({ module, version: revision })),
-  )
+  const loaded = integrity !== undefined
+    ? yield* loadVerifiedServer(entrypoint, integrity, watch)
+    : yield* Effect.promise(() =>
+        sources ? sources.read(entrypoint) : Host.load(entrypoint).then((module) => ({ module, version: revision })),
+      )
   const value = (yield* Schema.decodeUnknownEffect(Module)(loaded.module).pipe(
     Effect.mapError(
       (cause) =>
@@ -183,4 +208,26 @@ const loadServer = Effect.fn("PluginModule.loadServer")(function* (
     ),
   )).default
   return { plugin: "effect" in value ? value : PluginPromise.fromPromise(value), version: loaded.version }
+})
+
+const loadVerifiedServer = Effect.fn("PluginModule.loadVerifiedServer")(function* (
+  entrypoint: string,
+  integrity: string,
+  watch: (file: string) => Effect.Effect<void>,
+) {
+  const file = fileURLToPath(entrypoint)
+  yield* watch(file)
+  const bytes = yield* Effect.tryPromise({
+    try: () => readFile(file),
+    catch: () => new LoadError({ message: "Unable to read the pinned server plugin entry" }),
+  })
+  if (`sha256:${Hash.sha256(bytes)}` !== integrity)
+    return yield* new LoadError({ message: "Server plugin entry does not match its configured integrity" })
+  // Use exactly the bytes we verified. Importing the original path here would reopen it after the check.
+  const module = yield* Effect.tryPromise({
+    try: () => Host.load(`data:text/javascript;base64,${bytes.toString("base64")}`),
+    // Import failures can include the data URL; it contains the complete module source.
+    catch: () => new LoadError({ message: "Unable to load the pinned server plugin entry" }),
+  })
+  return { module, version: integrity }
 })

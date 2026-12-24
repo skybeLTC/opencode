@@ -46,7 +46,7 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
       operation.target === "*" ||
       operation.target.endsWith(".*") ||
       operation.target.startsWith("opencode.")
-    if (selectsPlugins) {
+    if (selectsPlugins && operation.integrity === undefined) {
       matched.forEach((plugin) => enabled.add(plugin.id))
       continue
     }
@@ -77,8 +77,13 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
         state: { status: "failed", error: plugin.error, ref: plugin.ref },
         features: { server: true },
       })
-      // The new revision never became a generation, so the one already running keeps its place.
       const retained = packages.get(operation.target) ?? running.get(operation.target)
+      if (operation.integrity !== undefined || retained?.failClosed) {
+        if (retained) enabled.delete(retained.id)
+        packages.delete(operation.target)
+        continue
+      }
+      // A failing ordinary revision never became a generation, so the one already running keeps its place.
       if (!retained) continue
       packages.set(operation.target, retained)
       enabled.add(retained.id)
@@ -142,6 +147,15 @@ export const layer = Layer.effectDiscard(
     let cycle = 0
     let generation = 0
     let observed = 0
+    // Start source consumers before activation, without an extra merge/debounce boundary delaying them.
+    // Each source owns its upstream subscriptions; the queue retains the latest observed request.
+    const triggers = yield* Queue.sliding<number>(1)
+    // Make accepted work visible to awaitActivation before coalescing the burst.
+    const notify = Effect.gen(function* () {
+      observed++
+      if (!release) release = yield* registry.hold()
+      yield* Queue.offer(triggers, observed)
+    })
 
     const activate = Effect.fn("PluginSupervisor.activate")(function* () {
       const current = ++generation
@@ -219,23 +233,16 @@ export const layer = Layer.effectDiscard(
                 ),
               { concurrency: "unbounded", discard: true },
             )
+            if (current !== generation) return
             const next = new Set(checked.flatMap(([target, available]) => (available ? [target] : [])))
             if (next.size === outdated.size && [...next].every((target) => outdated.has(target))) return
             outdated = next
-            yield* apply(resolved)
+            // Package checks can outlive a newer activation. Refresh the inventory without replaying old definitions.
+            yield* notify
           }),
         ),
         Effect.forkScoped({ startImmediately: true }),
       )
-    })
-    // Start source consumers before activation, without an extra merge/debounce boundary delaying them.
-    // Each source owns its upstream subscriptions; the queue retains the latest observed request.
-    const triggers = yield* Queue.sliding<number>(1)
-    // Make accepted work visible to awaitActivation before coalescing the burst.
-    const notify = Effect.gen(function* () {
-      observed++
-      if (!release) release = yield* registry.hold()
-      yield* Queue.offer(triggers, observed)
     })
     const watch = <A>(stream: Stream.Stream<A>) =>
       stream.pipe(

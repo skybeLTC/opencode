@@ -1,7 +1,7 @@
 import { describe, expect, setDefaultTimeout } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Deferred, Duration, Effect, Fiber, Layer, Schedule } from "effect"
+import { Deferred, Duration, Effect, Fiber, Layer, Logger, Schedule } from "effect"
 import { TestClock } from "effect/testing"
 import { define } from "@opencode/plugin/effect/plugin"
 import { Event } from "@opencode/schema/config"
@@ -11,6 +11,7 @@ import { Config } from "@opencode/core/config"
 import { Integration } from "@opencode/core/integration"
 import { Global } from "@opencode/util/global"
 import { Npm } from "@opencode/util/npm"
+import { Hash } from "@opencode/util/hash"
 import { Bus } from "@opencode/core/bus"
 import { Command } from "@opencode/core/command"
 import { Database } from "@opencode/core/database/database"
@@ -26,7 +27,7 @@ import { tempGlobalLayer } from "../fixture/global"
 import { organizationPolicy } from "../fixture/policy"
 import { offlineModels } from "../fixture/models"
 import { tmpdirScoped } from "../fixture/tmpdir"
-import { advance } from "../lib/clock"
+import { advance, drain } from "../lib/clock"
 import { testEffect } from "../lib/effect"
 
 // Real Location boot with plugin-directory discovery, so local plugin files are loaded and reloaded.
@@ -38,6 +39,9 @@ const npm = {
   gate: undefined as Deferred.Deferred<void> | undefined,
   inflight: 0,
   peak: 0,
+  check: (_name: string): Effect.Effect<boolean> => Effect.succeed(false),
+  follows: (_name: string): Effect.Effect<boolean> => Effect.succeed(false),
+  update: (_name: string): Effect.Effect<void> => Effect.void,
 }
 
 const npmLayer = Layer.succeed(
@@ -52,9 +56,9 @@ const npmLayer = Layer.succeed(
         npm.inflight--
         return { directory: npm.directory, name }
       }),
-    check: () => Effect.succeed(false),
-    update: (name) => Effect.succeed({ directory: npm.directory, name }),
-    follows: () => Effect.succeed(false),
+    check: (name) => npm.check(name),
+    update: (name) => npm.update(name).pipe(Effect.as({ directory: npm.directory, name })),
+    follows: (name) => npm.follows(name),
     reject: () => Effect.succeed(false),
     which: () => Effect.undefined,
   }),
@@ -87,16 +91,27 @@ const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SdkPlugins.node, LocationServiceMap.node]), [
     Global.node.replace(tempGlobalLayer),
     offlineModels,
+    Npm.node.replace(npmLayer),
     LocationServiceMap.node.replace(instances),
   ]).pipe(Layer.provideMerge(Watcher.testLayer)),
 )
 
-const greeter = (command: string) => `export default {
+const greeter = (command: string, afterRegister = "") => `export default {
   id: "greeter",
   async setup(ctx) {
     await ctx.command.transform((editor) => editor.add({ name: "${command}", execute: async () => {} }))
+    ${afterRegister}
   },
 }`
+
+async function pinnedPackage(root: string, source: string) {
+  await Bun.write(
+    path.join(root, "package.json"),
+    JSON.stringify({ name: "fixture-pinned-plugin", type: "module", exports: { ".": "./index.mjs" } }),
+  )
+  await Bun.write(path.join(root, "index.mjs"), source)
+  return { package: root, integrity: `sha256:${Hash.sha256(source)}` }
+}
 
 // Real-time polling: reloads do filesystem work that the TestClock cannot advance.
 const settle = (predicate: () => boolean, attempts = 200): Effect.Effect<void, string> =>
@@ -287,6 +302,204 @@ describe("PluginSupervisor reload", () => {
       }).pipe(
         Effect.scoped,
         Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+      )
+    }),
+  )
+
+  for (const replacement of ["digest mismatch", "broken path", "manifest error", "import failure", "setup failure"] as const) {
+    it.live(`does not restore a pinned native plugin after ${replacement}`, () =>
+      Effect.gen(function* () {
+        const directory = yield* tmpdirScoped()
+        const root = path.join(directory.path, ".opencode/plugins/fixture-pinned-plugin")
+        const entry = path.join(root, "index.mjs")
+        const config = path.join(directory.path, "opencode.json")
+        const marker = path.join(directory.path, "evaluated")
+        const approved = greeter("pinned-v1")
+        const next = {
+          "digest mismatch": `await Bun.write(${JSON.stringify(marker)}, "evaluated"); ${greeter("unpinned")}`,
+          "broken path": approved,
+          "manifest error": approved,
+          "import failure": "throw new Error('synthetic import failure'); export default {}",
+          "setup failure": greeter("partial-setup", 'throw new Error("synthetic setup failure")'),
+        }[replacement]
+        const settings = (source: string) => JSON.stringify({
+          plugins: [{ package: root, integrity: `sha256:${Hash.sha256(source)}` }],
+        })
+        yield* Effect.promise(async () => {
+          await pinnedPackage(root, approved)
+          await Bun.write(config, settings(approved))
+        })
+        const bus = yield* Bus.Service
+        const watcher = yield* Watcher.Test
+        const locations = yield* LocationServiceMap.Service
+        yield* Effect.gen(function* () {
+          const plugins = yield* Plugin.Service
+          const commands = yield* Command.Service
+          yield* plugins.awaitActivation
+          expect(yield* commands.get("pinned-v1")).toBeDefined()
+          yield* Effect.promise(async () => {
+            if (replacement === "broken path") {
+              const parent = path.dirname(root)
+              await fs.rename(parent, path.join(directory.path, "retired-plugins"))
+              await fs.writeFile(parent, "not a directory")
+              return
+            }
+            if (replacement === "manifest error") {
+              const manifest = path.join(root, "package.json")
+              await fs.rm(manifest)
+              await fs.mkdir(manifest)
+              return
+            }
+            await Bun.write(entry, next)
+            if (replacement === "setup failure" || replacement === "import failure") await Bun.write(config, settings(next))
+          })
+          if (replacement === "setup failure" || replacement === "import failure")
+            yield* watcher.emit({ path: config, type: "update" })
+          else yield* bus.publish(Event.Updated, {})
+          const expected = {
+            "digest mismatch": "configured integrity",
+            "broken path": "Plugin failed to load",
+            "manifest error": "Plugin failed to load",
+            "import failure": "Unable to load the pinned server plugin entry",
+            "setup failure": "Pinned server plugin setup failed",
+          }[replacement]
+          expect(yield* failed(plugins)).toMatchObject({
+            state: { error: expect.stringContaining(expected) },
+          })
+          expect(yield* commands.get("pinned-v1")).toBeUndefined()
+          expect(yield* commands.get("unpinned")).toBeUndefined()
+          expect(yield* commands.get("partial-setup")).toBeUndefined()
+          expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+        )
+      }),
+    )
+  }
+
+  it.effect("does not replay a retired pinned plugin when an old package update finishes", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const returned = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() =>
+        Deferred.succeed(release, undefined).pipe(
+          Effect.andThen(Effect.sync(() => {
+            npm.check = () => Effect.succeed(false)
+            npm.follows = () => Effect.succeed(false)
+            npm.update = () => Effect.void
+          })),
+        ),
+      )
+      npm.check = (name) => Effect.succeed(name === "fixture-update")
+      npm.follows = npm.check
+      npm.update = () =>
+        Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.tap(() => Deferred.succeed(returned, undefined)),
+          Effect.asVoid,
+        )
+      npm.directory = path.join(directory.path, "fixture-update")
+      npm.gate = undefined
+      const root = path.join(directory.path, "pinned")
+      const config = path.join(directory.path, "opencode.json")
+      const pin = yield* Effect.promise(async () => {
+        await Bun.write(path.join(npm.directory, "package.json"), JSON.stringify({
+          name: "fixture-update",
+          exports: { ".": "./index.ts" },
+        }))
+        await Bun.write(path.join(npm.directory, "index.ts"), greeter("update-v1").replace('"greeter"', '"update"'))
+        const pin = await pinnedPackage(root, greeter("pinned-v1"))
+        await Bun.write(config, JSON.stringify({ plugins: [pin, "fixture-update"] }))
+        return pin
+      })
+      const watcher = yield* Watcher.Test
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        const commands = yield* Command.Service
+        const updating = yield* Deferred.await(entered).pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* advance(() => updating.pollUnsafe() !== undefined)
+        yield* Fiber.join(updating)
+        expect(yield* commands.get("update-v1")).toBeDefined()
+        expect(yield* commands.get("pinned-v1")).toBeDefined()
+
+        // The pending update belongs to a now-removed target; it must not reapply its old definitions.
+        yield* Effect.promise(async () => {
+          await Bun.write(path.join(root, "index.mjs"), greeter("unpinned"))
+          await Bun.write(config, JSON.stringify({ plugins: [pin] }))
+        })
+        yield* watcher.emit({ path: config, type: "update" })
+        const rejected = yield* failed(plugins).pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* advance(() => rejected.pollUnsafe() !== undefined)
+        expect(yield* Fiber.join(rejected)).toMatchObject({
+          state: { error: expect.stringContaining("configured integrity") },
+        })
+        yield* drain
+        const rejectedAndReady = yield* plugins.awaitActivation.pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* advance(() => rejectedAndReady.pollUnsafe() !== undefined)
+        yield* Fiber.join(rejectedAndReady)
+        expect(yield* commands.get("pinned-v1")).toBeUndefined()
+
+        yield* Deferred.succeed(release, undefined)
+        yield* Deferred.await(returned)
+        yield* drain
+        const ready = yield* plugins.awaitActivation.pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* advance(() => ready.pollUnsafe() !== undefined)
+        yield* Fiber.join(ready)
+        expect(yield* commands.get("update-v1")).toBeUndefined()
+        expect(yield* commands.get("pinned-v1")).toBeUndefined()
+        expect(yield* commands.get("unpinned")).toBeUndefined()
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+      )
+    }),
+  )
+
+  it.live("reports a pinned transform failure without logging the server entry source", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const source = `// PINNED_TRANSFORM_SOURCE_MARKER
+        export default {
+          id: "pinned-transform",
+          async setup(ctx) {
+            await ctx.command.transform((editor) => {
+              editor.add({ name: "partial-transform", execute: async () => {} })
+              throw new Error("synthetic failure at " + import.meta.url)
+            })
+          },
+        }`
+      yield* Effect.promise(async () => {
+        const pin = await pinnedPackage(path.join(directory.path, "pinned"), source)
+        await Bun.write(path.join(directory.path, "opencode.json"), JSON.stringify({ plugins: [pin] }))
+      })
+      const logs: string[] = []
+      const logger = Logger.make((entry) => logs.push(Logger.formatJson.log(entry)))
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        const commands = yield* Command.Service
+        yield* plugins.awaitActivation
+        const failure = yield* failed(plugins)
+        expect(failure.state).toMatchObject({
+          status: "failed",
+          error: expect.stringContaining("command.transform failed"),
+          ref: expect.stringMatching(/^err_/),
+        })
+        expect(yield* commands.get("partial-transform")).toBeUndefined()
+        const output = logs.join("\n")
+        expect(output).toContain("disabled plugin after transform failure")
+        expect(output).toContain("pinned-transform")
+        expect(output).not.toContain("PINNED_TRANSFORM_SOURCE_MARKER")
+        expect(output).not.toContain("data:text/javascript;base64,")
+        expect(output).not.toContain(Buffer.from(source).toString("base64"))
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+        Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
       )
     }),
   )

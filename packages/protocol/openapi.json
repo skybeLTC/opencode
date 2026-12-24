@@ -19693,6 +19693,27 @@
           },
           "options": {
             "type": "object"
+          },
+          "integrity": {
+            "type": "string",
+            "description": "Expected server entry digest (`sha256:<64 lowercase hex digits>`) of a local, server-only, self-contained .mjs plugin. Does not grant plugin permissions or verify external imports."
+          },
+          "authorizeOAuth": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "integration": {
+                  "type": "string"
+                },
+                "method": {
+                  "type": "string"
+                }
+              },
+              "required": ["integration", "method"],
+              "additionalProperties": false
+            },
+            "description": "Declares native OAuth methods eligible for delegation to a verified server plugin. Only literal declarations in a trusted, explicitly selected config file are considered. This entry alone does not grant access to credentials."
           }
         },
         "required": ["package"],

@@ -3,6 +3,7 @@ export * as Plugin from "./service.js"
 // The service tag lives apart from the layer so Session entry points can wait on activation without
 // importing the plugin host, which itself depends on Session.
 import { Plugin } from "@opencode/schema/plugin"
+import type { ConfigPlugin } from "@opencode/schema/config/plugin"
 import type { Plugin as PluginDefinition } from "@opencode/plugin/effect/plugin"
 import { Context, type Effect, type Exit } from "effect"
 
@@ -22,6 +23,9 @@ export type Failure = Plugin.Info & { readonly state: Extract<Plugin.State, { re
 
 export type Generation = PluginDefinition & {
   readonly revision: string
+  /** A verified server entry must not be restored after a failed replacement. */
+  readonly failClosed?: true
+  readonly authorizedOAuth?: readonly ConfigPlugin.OAuthMethod[]
   readonly source?: Plugin.Source
   readonly features?: Plugin.Features
   /**

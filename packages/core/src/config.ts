@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util"
 import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
 import { Context, Effect, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
+import type { ConfigPlugin } from "@opencode/schema/config/plugin"
 import { App } from "./app.js"
 import { Credential } from "./credential.js"
 import { FlagResolve } from "./flag/resolve.js"
@@ -21,6 +22,8 @@ import { ConfigDiscovery } from "./config/discovery.js"
 import { ConfigWatch } from "./config/watch.js"
 import { ConfigIntegration } from "./config/integration.js"
 import { ConfigManaged } from "./config/managed.js"
+import { ConfigTrustedFile } from "./config/trusted-file.js"
+import { ConfigPluginAuthorization } from "./config/plugin/authorization.js"
 import { ManagedPolicy } from "./managed-policy.js"
 import { Connection } from "@opencode/schema/connection"
 import { WellKnown } from "./wellknown.js"
@@ -37,6 +40,8 @@ export type IntegrationResult = ConfigIntegration.IntegrationResult
 export interface Interface {
   /** Returns location config documents and discovery sources from lowest to highest priority. */
   readonly entries: () => Effect.Effect<Entry[]>
+  /** Host provenance; only the exact document produced by the trusted explicit source can have declarations here. */
+  readonly literalPluginAuthorizations?: (document: Document) => readonly ConfigPlugin.Entry[]
   /** Compatibility roots consumed by internal compatibility plugins. */
   readonly compatibility?: () => Effect.Effect<{
     readonly claude: readonly AbsolutePath[]
@@ -145,6 +150,8 @@ export const layer = (options?: Options) =>
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
       const reloadLock = Semaphore.makeUnsafe(1)
       const updateLock = Semaphore.makeUnsafe(1)
+      const authorizations = new WeakMap<Document, readonly ConfigPlugin.Entry[]>()
+      const literalFor = (entry: Entry) => entry.type === "document" ? authorizations.get(entry) ?? [] : []
       const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
       const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
       const parseInfo = Effect.fn("Config.parseInfo")(function* (text: string, source: string) {
@@ -182,14 +189,17 @@ export const layer = (options?: Options) =>
         })
       })
 
-      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>) {
-        const text = yield* fs.readFileStringSafe(filepath)
+      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>, explicit = false) {
+        const trusted = explicit ? yield* Effect.promise(() => ConfigTrustedFile.read(filepath)) : undefined
+        const text = trusted ?? (yield* fs.readFileStringSafe(filepath))
         if (text === undefined) return
         references.add(filepath)
         const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text, references })
         const info = yield* parseInfo(substituted, filepath)
         if (!info) return
-        return new Document({ type: "document", path: AbsolutePath.make(filepath), info })
+        const document = new Document({ type: "document", path: AbsolutePath.make(filepath), info })
+        if (trusted !== undefined) authorizations.set(document, ConfigPluginAuthorization.literal(trusted))
+        return document
       })
 
       const loadWellknownEntry = Effect.fnUntraced(function* (entry: WellKnown.Entry, references: Set<string>) {
@@ -305,7 +315,7 @@ export const layer = (options?: Options) =>
         )
 
         const explicit = sources.explicit
-          ? yield* loadFile(sources.explicit, references).pipe(
+          ? yield* loadFile(sources.explicit, references, true).pipe(
               Effect.map((config) => (config ? [config] : [])),
               Effect.orDie,
             )
@@ -457,7 +467,8 @@ export const layer = (options?: Options) =>
         const compatibilityChanged =
           !isDeepStrictEqual(sources.claude, next.sources.claude) ||
           !isDeepStrictEqual(sources.agents, next.sources.agents)
-        if (isDeepStrictEqual(configs, next.configs) && !compatibilityChanged) return
+        if (!compatibilityChanged && isDeepStrictEqual(configs, next.configs) &&
+          isDeepStrictEqual(configs.map(literalFor), next.configs.map(literalFor))) return
         sources = next.sources
         configs = next.configs
         yield* bus.publish(Event.Updated, {})
@@ -544,6 +555,7 @@ export const layer = (options?: Options) =>
       )
 
       return Service.of({
+        literalPluginAuthorizations: literalFor,
         entries: Effect.fnUntraced(function* () {
           return configs
         }),
