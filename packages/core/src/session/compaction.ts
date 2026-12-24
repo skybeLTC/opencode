@@ -18,7 +18,7 @@ import type { StreamOptions } from "@opencode/ai/route"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Cause, Clock, Context, DateTime, Effect, Equal, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
+import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
@@ -680,19 +680,10 @@ export const layer = Layer.effect(
       background?: Background,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
-      if (context.model.boundPrimary) {
-        const current = yield* store.get(context.session.id)
-        if (
-          !current ||
-          !Equal.equals(current.model, context.session.model) ||
-          current.agent !== context.session.agent ||
-          !Equal.equals(current.location, context.session.location) ||
-          !(yield* context.model.boundPrimary.catalogCurrent)
-        )
-          return yield* Effect.fail<Failure>({
-            error: { type: "provider.unsupported-operation", message: "The bound compaction selection is no longer current" },
-          })
-      }
+      if (context.model.boundPrimary && !(yield* SessionModelRequest.boundSelectionCurrent(store, context)))
+        return yield* Effect.fail<Failure>({
+          error: { type: "provider.unsupported-operation", message: "The bound compaction selection is no longer current" },
+        })
       if (prepared.event.result) {
         if (context.model.boundResponses && prepared.event.result.native !== undefined) {
           return yield* Effect.fail<Failure>({
@@ -941,6 +932,9 @@ export const layer = Layer.effect(
         messages: base.messages,
         webSocket,
         inputTokens: { measured: budget, estimated: 0 },
+        boundFollowupSelection: context.model.boundPrimary
+          ? SessionModelRequest.boundSelectionCurrent(store, context)
+          : undefined,
       })
     }
 

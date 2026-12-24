@@ -17,7 +17,7 @@ import {
   type ToolResultPart,
   UserMessage,
 } from "@opencode/ai/effect"
-import type { StreamOptions } from "@opencode/ai/route"
+import type { HttpMiddleware, StreamOptions } from "@opencode/ai/route"
 import type {
   SessionCompaction,
   SessionContext,
@@ -30,7 +30,7 @@ import type {
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Content } from "@opencode/schema/tool"
-import { Cause, Context, Effect, Layer, Result, Stream } from "effect"
+import { Cause, Context, Effect, Equal, Layer, Result, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "../app.js"
@@ -43,6 +43,7 @@ import { SessionAffinity } from "./affinity.js"
 import { SessionModelTransport } from "./model-transport.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
+import type { SessionStore } from "./store.js"
 import { SessionSystemPrompt } from "./system-prompt.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import type { SessionMessage } from "./message.js"
@@ -90,6 +91,7 @@ export interface Input {
   readonly webSocket?: "session"
   /** Prompt size, measured by the provider or estimated. The default output limit leaves room for it. */
   readonly inputTokens?: { readonly measured: number; readonly estimated: number }
+  readonly boundFollowupSelection?: Effect.Effect<boolean>
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -252,6 +254,21 @@ export const boundImages = (messages: LLMRequest["messages"]) => {
 
 type Definitions = PluginHooks.Domains["session"]["context"]["tools"]
 
+export const boundSelectionCurrent = Effect.fnUntraced(function* (
+  store: SessionStore.Interface,
+  input: Pick<Input, "session" | "model">,
+) {
+  const current = yield* store.get(input.session.id)
+  return (
+    current !== undefined &&
+    Equal.equals(current.model, input.session.model) &&
+    current.agent === input.session.agent &&
+    Equal.equals(current.location, input.session.location) &&
+    input.model.boundPrimary !== undefined &&
+    (yield* input.model.boundPrimary.catalogCurrent)
+  )
+})
+
 /** Builds the model request for each session flow. Each entry runs its own plugin hook. */
 export interface Interface {
   readonly primary: (input: Input) => Effect.Effect<Prepared<SessionContext>>
@@ -371,6 +388,13 @@ export const layer = Layer.effect(
       const hasHttpHooks =
         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
         (yield* hooks.has("session", "http.response", model.ref.providerID))
+      const send: HttpMiddleware = (req, handler) =>
+        Effect.gen(function* () {
+          // A hook can publish a new selection while shaping or inspecting a follow-up.
+          if (input.boundFollowupSelection && !(yield* input.boundFollowupSelection))
+            return yield* Effect.fail(new Error("The bound compaction selection is no longer current"))
+          return yield* handler(req)
+        })
       const http: StreamOptions["http"] = hasHttpHooks
         ? (req, handler) =>
             Effect.gen(function* () {
@@ -388,7 +412,7 @@ export const layer = Layer.effect(
                         before.request.headers.get("content-type") ?? undefined,
                       )
                     : HttpClientRequest.fromWeb(before.request)
-              const res = yield* handler(sent)
+              const res = yield* send(sent, handler)
               const response = new Response(
                 [204, 205, 304].includes(res.status) ? null : yield* Stream.toReadableStreamEffect(res.stream),
                 { status: res.status, headers: res.headers },
@@ -402,7 +426,7 @@ export const layer = Layer.effect(
                 return yield* Effect.fail(new Error("Automatic subscription compaction requires the original response"))
               return HttpClientResponse.fromWeb(sent, after.response)
             })
-        : undefined
+        : input.boundFollowupSelection ? send : undefined
       // HTTP hooks wrap every HTTP request, including the WebSocket fallback path. The route decides
       // which transport actually carries the request, so both hook families are always offered.
       const webSocket =

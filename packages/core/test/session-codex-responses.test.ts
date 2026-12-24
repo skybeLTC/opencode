@@ -580,6 +580,37 @@ describe("bound overflow stops closed", () => {
     ),
   )
 
+  for (const phase of ["summary", "rebuilt-primary"] as const) {
+    it.effect(`does not send the ${phase} after its HTTP request hook switches model`, () => {
+      let count = 0
+      return scenario(
+        CodexResponses.headlessMethodID,
+        (_state, sends) =>
+          Effect.gen(function* () {
+            yield* prepareSession("fresh", " synthetic history".repeat(8_000))
+            const bus = yield* Bus.Service
+            const hooks = yield* PluginHooks.Service
+            const store = yield* SessionStore.Service
+            yield* hooks.register("session", "http.request", (event) => {
+              const switching = phase === "summary" ? event.kind === "compaction" : event.kind === "primary" && count === 2
+              if (!switching) return Effect.void
+              return bus.publish(SessionEvent.ModelSelected, {
+                sessionID,
+                model: Model.Ref.make({ providerID, id: Model.ID.make("switch-fixture-model") }),
+              })
+            })
+            const result = yield* runPrimary().pipe(Effect.result)
+            expect(sends).toHaveLength(phase === "summary" ? 1 : 2)
+            expect(result._tag).toBe("Failure")
+            const messages = yield* store.messages({ sessionID })
+            expect(messages.some((message) => message.type === "compaction" && message.status === "completed"))
+              .toBe(phase === "rebuilt-primary")
+          }),
+        { respond: () => ++count === 1 ? overflowResponse() : textResponse(count === 2 ? summary : "OK") },
+      )
+    })
+  }
+
   for (const trigger of ["threshold", "overflow"] as const) {
     it.effect(`${trigger}: a compaction hook cannot change the selected wire variant`, () =>
       scenario(
