@@ -673,7 +673,8 @@ const layer = Layer.effect(
               })
               .pipe(Effect.mapError(() => unavailable))
           : initial
-      if (!value || !sameAccount(value) || Credential.expiring(value, yield* Clock.currentTimeMillis, 0))
+      if (!value || !sameAccount(value) || Credential.expiring(value, yield* Clock.currentTimeMillis, 0) ||
+        implementation(value.methodID) !== method)
         return yield* unavailable
 
       const binding = CodexResponses.bind(

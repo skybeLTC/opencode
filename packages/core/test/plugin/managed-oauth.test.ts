@@ -83,7 +83,7 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
         await ctx.experimental.registerManagedOAuth({
           integration: "openai", method: "chatgpt-headless", label: "Fixture delegation",
           accountClaim: (claims) => claims.chatgpt_account_id,
-          allowsRefresh: () => false,
+          allowsRefresh: () => true,
           acceptsPackage: (id) => id === "@opencode/ai/providers/openai/responses",
           accountHeaders: (id) => ({ "chatgpt-account-id": id }),
           catalog: {
@@ -354,6 +354,77 @@ test("does not revive delegations in another Location after restoring a rejected
       expect((yield* connect(b.integration).pipe(Effect.flip)).message).toContain("not available")
       expect(yield* methodAvailable(b.integration)).toBe(false)
     }).pipe(Effect.ensuring(scenario.finish), Effect.provide(scenario.layer))
+  }),
+)
+
+test("keeps an already-issued refresh rotation without granting a new send after retirement", () =>
+  Effect.gen(function* () {
+    const scenario = yield* fixture("approved")
+    scenario.a.finishSetup.resolve()
+    const refreshStarted = Promise.withResolvers<void>()
+    const issuerReply = Promise.withResolvers<Response>()
+    let refreshes = 0
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (input: Request | string | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input)
+      if (url.origin !== "https://auth.openai.com" || url.pathname !== "/oauth/token")
+        return new Response(null, { status: 404 })
+      refreshes++
+      refreshStarted.resolve()
+      return issuerReply.promise
+    }, { preconnect: globalThis.fetch.preconnect }))
+    yield* Effect.addFinalizer(() => Effect.sync(() => fetch.mockRestore()))
+    yield* Effect.gen(function* () {
+      const first = yield* scenario.first
+      yield* first.plugins.awaitActivation
+      const expires = (yield* Clock.currentTimeMillis) + 60_000
+      const create = (name: Integration.ID, metadata: { accountID: string; orgID?: string }) =>
+        Credential.codexAliases.create({
+          integrationID: name,
+          label: name,
+          value: Credential.OAuth.make({
+            type: "oauth",
+            methodID: native,
+            access: secret,
+            refresh: "synthetic-original-refresh",
+            expires,
+            metadata,
+          }),
+        })
+      const org = Integration.ID.make("fixture-org-rejected")
+      const blocked = yield* create(org, { accountID: "fixture-account", orgID: "fixture-org" })
+      expect((yield* first.integration.codexResponses({
+        providerID: Provider.ID.make(org), integrationID: org, aliasOrigin: blocked.id,
+        purpose: "stateless-text", catalogCurrent: true,
+      }).pipe(Effect.result))._tag).toBe("Failure")
+      expect(refreshes).toBe(0)
+      expect(yield* Credential.codexAliases.get(org)).toEqual(blocked)
+
+      const saved = yield* create(account, { accountID: "fixture-account" })
+      const binding = yield* bind(first.integration, saved.id).pipe(Effect.result, Effect.forkScoped({ startImmediately: true }))
+      yield* Effect.promise(() => refreshStarted.promise)
+      expect(refreshes).toBe(1)
+      yield* scenario.writeAuthority(false)
+      expect((yield* connect(first.integration).pipe(Effect.flip)).message).toContain("no longer available")
+      const identity = `fixture.${Buffer.from('{"chatgpt_account_id":"fixture-account"}').toString("base64url")}.fixture`
+      issuerReply.resolve(Response.json({
+        id_token: identity,
+        access_token: "synthetic-rotated-access",
+        refresh_token: "synthetic-rotated-refresh",
+        expires_in: 3600,
+      }))
+      expect((yield* Fiber.join(binding))._tag).toBe("Failure")
+      expect(yield* Credential.codexAliases.get(account)).toMatchObject({
+        id: saved.id,
+        value: { access: "synthetic-rotated-access", refresh: "synthetic-rotated-refresh", methodID: native },
+      })
+      expect((yield* bind(first.integration, saved.id).pipe(Effect.result))._tag).toBe("Failure")
+      expect(refreshes).toBe(1)
+    }).pipe(
+      Effect.ensuring(scenario.finish.pipe(
+        Effect.andThen(Effect.sync(() => issuerReply.resolve(new Response(null, { status: 403 })))),
+      )),
+      Effect.provide(scenario.layer),
+    )
   }),
 )
 

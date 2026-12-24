@@ -365,7 +365,8 @@ const layer = Layer.effect(
           id,
           input.binding,
           Effect.gen(function* () {
-            const current = grantFor(yield* rowByID(id), input.binding)
+            const original = yield* rowByID(id)
+            const current = grantFor(original, input.binding)
             if (!current) return undefined
             if (!input.stale(current, yield* Clock.currentTimeMillis)) {
               yield* Effect.logInfo("credential refresh skipped", { credentialID: id, reason: "already_refreshed" })
@@ -380,8 +381,16 @@ const layer = Layer.effect(
                 Effect.gen(function* () {
                   const row = yield* tx.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get()
                    const latest = grantFor(row, input.binding)
-                  if (!latest || !Equal.equals(current, latest)) return { value: latest, written: false }
-                  yield* tx.update(CredentialTable).set({ value }).where(eq(CredentialTable.id, id)).run()
+                  if (!latest || !Equal.equals(current, latest) ||
+                    (input.binding.codexAlias && (row?.time_created !== original?.time_created ||
+                      row?.time_updated !== original?.time_updated)))
+                    return { value: latest, written: false }
+                  if (input.binding.codexAlias && row) {
+                    const updated = Math.max(row.time_updated + 1, yield* Clock.currentTimeMillis)
+                    yield* tx.update(CredentialTable).set({ value, time_updated: updated }).where(eq(CredentialTable.id, id)).run()
+                  } else {
+                    yield* tx.update(CredentialTable).set({ value }).where(eq(CredentialTable.id, id)).run()
+                  }
                   return { value, written: true }
                 }),
               )

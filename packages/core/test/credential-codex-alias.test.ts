@@ -164,6 +164,30 @@ it.effect("refuses alias-owned credentials at the ordinary connection resolver",
   }),
 )
 
+it.effect("discards a rotation when the original alias row version changed without changing the grant", () =>
+  Effect.gen(function* () {
+    const credentials = yield* Credential.Service
+    const database = yield* Database.Service
+    const value = oauth("original")
+    const original = yield* Credential.codexAliases.create({ integrationID, label: "Fixture alias", value })
+    const started = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const refresh = yield* credentials.refresh(original.id, {
+      binding,
+      stale: () => true,
+      refresh: () => Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+        Effect.as(oauth("rotated")),
+      ),
+    }).pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    yield* database.db.update(CredentialTable).set({ time_updated: 42 }).where(eq(CredentialTable.id, original.id)).run()
+    yield* Deferred.succeed(release, undefined)
+    expect(yield* Fiber.join(refresh)).toEqual(value)
+    expect(yield* Credential.codexAliases.get(integrationID)).toEqual(original)
+  }),
+)
+
 it.live("preserves an issuer-rotated grant when its local alias changes", () =>
   Effect.gen(function* () {
     const credentials = yield* Credential.Service
