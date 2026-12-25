@@ -22,6 +22,7 @@ import { AISDK } from "./aisdk.js"
 import { Credential } from "./credential.js"
 import { Integration } from "./integration.js"
 import { CodexResponses } from "./integration/codex-responses.js"
+import { defaultVerbosity } from "./plugin/verbosity.js"
 import { IntegrationConnection } from "./integration/connection.js"
 import { Capabilities, Compatibility, ID, Info, Model, Ref, VariantID } from "./model.js"
 import type { RuntimeInfo } from "./model.js"
@@ -143,14 +144,17 @@ export interface Resolved {
   /** A guarded Codex alias is one stateless attempt and never exposes raw provider diagnostics. */
   readonly boundResponses?: true
   /** Automatic text compaction uses the exact model and credential selected for this primary call. */
-  readonly boundPrimary?: {
-    readonly summary: () => LanguageModel
-    readonly catalogCurrent: Effect.Effect<boolean>
-    readonly overflowed: () => boolean
-    readonly rebuild: () => Resolved
-  }
+  readonly boundPrimary?: BoundRecovery
+  readonly boundReview?: BoundRecovery
   /** Milliseconds without streamed data before a WebSocket exchange fails; `false` disables the limit. */
   readonly chunkTimeout?: number | false
+}
+
+interface BoundRecovery {
+  readonly summary: () => LanguageModel
+  readonly catalogCurrent: Effect.Effect<boolean>
+  readonly overflowed: () => boolean
+  readonly rebuild: () => Resolved
 }
 
 export type MediaError =
@@ -524,6 +528,7 @@ const loadBoundResponses = Effect.fnUntraced(function* (
   model: RuntimeInfo,
   binding: CodexResponses.Binding,
   dependencies: Dependencies,
+  reviewVerbosity?: "low",
 ) {
   const baseURL = model.settings?.baseURL ?? binding.baseURL
   const unsupported = () =>
@@ -555,6 +560,7 @@ const loadBoundResponses = Effect.fnUntraced(function* (
     return yield* unsupported()
   const http = OpenAIResponses.httpTransport
   const variant = runtime.options?.providerOptions
+  let reviewerVerbosity: "low" | undefined
   return (kind: "original" | "manual-summary" | "auto-summary" | "rebuilt-primary") => {
     const followup = kind === "auto-summary" || kind === "rebuilt-primary"
     const summary = kind === "manual-summary" || kind === "auto-summary"
@@ -575,13 +581,17 @@ const loadBoundResponses = Effect.fnUntraced(function* (
         )
       // Session hooks and history can change the variant after model resolution. Do not start
       // automatic recovery for a different effective variant or send a follow-up that changes it.
+      const verbosity = input.body.text?.verbosity
+      const expectedVerbosity = variant?.textVerbosity ?? (followup ? reviewerVerbosity : undefined)
       atSelectedVariant =
         input.body.reasoning?.effort === variant?.reasoningEffort &&
         input.body.reasoning?.summary === variant?.reasoningSummary &&
         input.body.reasoning?.mode === variant?.reasoningMode &&
         input.body.reasoning?.context === variant?.reasoningContext &&
-        input.body.text?.verbosity === variant?.textVerbosity &&
+        (verbosity === expectedVerbosity || (kind === "original" && expectedVerbosity === undefined &&
+          reviewVerbosity !== undefined && verbosity === reviewVerbosity)) &&
         input.body.service_tier === variant?.serviceTier
+      if (kind === "original" && atSelectedVariant && verbosity === reviewVerbosity) reviewerVerbosity = reviewVerbosity
       if (followup && !atSelectedVariant)
         return Effect.fail(new AIError({
           reason: new InvalidRequestError({ message: "Bound automatic compaction cannot change the selected wire variant" }),
@@ -684,7 +694,9 @@ export const layer = Layer.effect(
       purpose?: CodexResponses.Purpose,
     ) {
       const { provider, credential, runtimeInfo, guard } = yield* prepare(selected, variant, purpose)
-      const bound = guard ? yield* loadBoundResponses(runtimeInfo, guard, dependencies) : undefined
+      const bound = guard ? yield* loadBoundResponses(
+        runtimeInfo, guard, dependencies, purpose === "session-review" ? defaultVerbosity(selected, variant) : undefined,
+      ) : undefined
       const attempt = bound?.(purpose === "session-manual-compaction" ? "manual-summary" : "original")
       const model = attempt?.model ?? (yield* fromCatalogModel(runtimeInfo, credential, dependencies))
       const runtime =
@@ -712,7 +724,7 @@ export const layer = Layer.effect(
         ...(guard ? { boundResponses: true as const } : {}),
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
       }
-      if (!bound || !attempt || purpose !== "session-primary") return resolved
+      if (!bound || !attempt || (purpose !== "session-primary" && purpose !== "session-review")) return resolved
       const catalogCurrent = Effect.gen(function* () {
         const current = yield* models.get(selected.providerID, selected.id)
         const currentProvider = yield* providers.get(selected.providerID)
@@ -722,17 +734,20 @@ export const layer = Layer.effect(
           isDeepStrictEqual(currentProvider, provider) &&
           models.catalogProvider(current)?.provider === currentProvider
       })
-      const primary = (call: typeof attempt): Resolved => ({
-        ...resolved,
-        model: call.model,
-        boundPrimary: {
+      const bindCall = (call: typeof attempt): Resolved => {
+        const recovery: BoundRecovery = {
           summary: () => bound("auto-summary").model,
           catalogCurrent,
           overflowed: call.overflowed,
-          rebuild: () => primary(bound("rebuilt-primary")),
-        },
-      })
-      return primary(attempt)
+          rebuild: () => bindCall(bound("rebuilt-primary")),
+        }
+        return {
+          ...resolved,
+          model: call.model,
+          ...(purpose === "session-primary" ? { boundPrimary: recovery } : { boundReview: recovery }),
+        }
+      }
+      return bindCall(attempt)
     })
     const loadMedia = Effect.fnUntraced(function* <Runtime>(
       ref: Ref,

@@ -63,6 +63,7 @@ export type Estimate = { readonly measured: number; readonly estimated: number }
 export type Trigger =
   /** `overflow`: the provider just rejected this context as too long. `estimate` is `estimatePrompt(context)`. */
   | { readonly reason: "auto" | "overflow"; readonly context: SessionContext.Loaded; readonly estimate?: Estimate }
+  | { readonly reason: "review-overflow"; readonly context: SessionContext.Loaded; readonly current: Effect.Effect<boolean> }
   /** `inputID` is the `/compact` inbox item, whose message shows the outcome. */
   | { readonly reason: "manual"; readonly context: SessionContext.Loaded; readonly inputID: SessionMessage.ID }
 
@@ -288,7 +289,7 @@ export const layer = Layer.effect(
       automatic = false,
     ) {
       const agent = native || context.model.boundResponses ? undefined : yield* agents.get(Agent.ID.make("compaction"))
-      const summary = automatic ? context.model.boundPrimary?.summary() : undefined
+      const summary = automatic ? (context.model.boundPrimary ?? context.model.boundReview)?.summary() : undefined
       const model =
         (summary && { ...context.model, model: summary }) ??
         (agent?.model &&
@@ -311,10 +312,12 @@ export const layer = Layer.effect(
       const settings = state.get()
       const context = trigger.context
 
-      if (context.model.boundResponses && trigger.reason !== "manual" && !context.model.boundPrimary)
+      if (context.model.boundResponses && trigger.reason !== "manual" && !context.model.boundPrimary && !context.model.boundReview)
         return { status: "skipped" }
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
+      if (trigger.reason === "review-overflow" && (!context.model.boundReview || !(yield* trigger.current)))
+        return { status: "skipped" }
       if (
         trigger.reason === "auto" &&
         !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
@@ -335,7 +338,9 @@ export const layer = Layer.effect(
       // opens here, before any wait, so a background summary still being written shows as a running compaction.
       if (trigger.reason !== "manual")
         yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
-      const swapped = held ? yield* usePrecomputed(selected, held, budget, native) : undefined
+      const swapped = held && trigger.reason !== "review-overflow"
+        ? yield* usePrecomputed(selected, held, budget, native)
+        : undefined
       const compaction = swapped
         ? Effect.succeed(swapped)
         : native
@@ -343,7 +348,11 @@ export const layer = Layer.effect(
           : summarize(selected, budget, settings.keep)
       return yield* compaction.pipe(
         Effect.matchEffect({
-          onSuccess: (result) => publish(selected, result),
+          onSuccess: (result) => selected.reason === "review-overflow"
+            ? selected.current.pipe(Effect.flatMap((current) => publish(selected, current ? result : {
+                error: { type: "provider.unsupported-operation", message: "The bound review selection is no longer current" },
+              })))
+            : publish(selected, result),
           onFailure: (failure) => publish(selected, failure),
         }),
       )
@@ -530,12 +539,14 @@ export const layer = Layer.effect(
       )
       const headings = SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##"))
       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
-      const prepared = yield* prepare(context, messages, budget)
+      const prepared = yield* prepare(context, messages, budget, undefined,
+        trigger.reason === "review-overflow" ? trigger.current : undefined)
       // Size the unchanged request with the number that decided to compact: the last response's count plus an
       // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.
       // A hook can still make this request larger than that count; the provider then rejects it and it is resent as
       // text. An overflow already proved the count low, so it keeps the character estimate.
-      const measured = trigger.reason === "overflow" ? undefined : measuredPrompt({ ...context, messages })
+      const overflow = trigger.reason === "overflow" || trigger.reason === "review-overflow"
+      const measured = overflow ? undefined : measuredPrompt({ ...context, messages })
 
       // Hooks saw the request without the summary prompt, so it is appended here. A reply that ignores the
       // template gets one reminder before it counts as a failure.
@@ -576,7 +587,7 @@ export const layer = Layer.effect(
       // for the tail would leave them in neither the summary nor the tail. Where 15% of the window is under
       // `RESERVE_MIN`, the ceiling equals `summaryRoom`, so automatic compaction always takes this fallback.
       const fit =
-        trigger.reason === "overflow"
+        overflow
           ? budget
           : Math.max(budget, summaryRoom(context.model.limit, prepared.request.maxTokens))
       const result = yield* deliver(
@@ -589,7 +600,7 @@ export const layer = Layer.effect(
           history: withoutTail(prepared.request, keepID),
           measured,
           // The provider just rejected this conversation, so sending it unchanged again would be rejected too.
-          text: trigger.reason === "overflow",
+          text: overflow,
         },
         background,
       )
@@ -680,7 +691,8 @@ export const layer = Layer.effect(
       background?: Background,
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
-      if (context.model.boundPrimary && !(yield* SessionModelRequest.boundSelectionCurrent(store, context)))
+      const bound = context.model.boundPrimary || context.model.boundReview
+      if (bound && !(yield* SessionModelRequest.boundSelectionCurrent(store, context)))
         return yield* Effect.fail<Failure>({
           error: { type: "provider.unsupported-operation", message: "The bound compaction selection is no longer current" },
         })
@@ -690,7 +702,7 @@ export const layer = Layer.effect(
             error: { type: "provider.unsupported-operation", message: "Subscription compaction requires a text summary" },
           })
         }
-        if (context.model.boundPrimary)
+        if (bound)
           return yield* Effect.fail<Failure>({
             error: { type: "provider.unsupported-operation", message: "Automatic subscription compaction requires a provider response" },
           })
@@ -920,6 +932,7 @@ export const layer = Layer.effect(
       messages: ReadonlyArray<SessionMessage.Info>,
       budget: number,
       webSocket?: "session",
+      reviewCurrent?: Effect.Effect<boolean>,
     ) => {
       const base = transcript(context, messages)
       return requests.compaction({
@@ -932,9 +945,9 @@ export const layer = Layer.effect(
         messages: base.messages,
         webSocket,
         inputTokens: { measured: budget, estimated: 0 },
-        boundFollowupSelection: context.model.boundPrimary
+        boundFollowupSelection: reviewCurrent ?? (context.model.boundPrimary
           ? SessionModelRequest.boundSelectionCurrent(store, context)
-          : undefined,
+          : undefined),
       })
     }
 

@@ -41,6 +41,7 @@ export type Request = {
   readonly kind: SessionRequestKind
   readonly agent: Agent.ID
   readonly manualCompaction?: true
+  readonly review?: true
 }
 
 export interface Interface {
@@ -137,7 +138,7 @@ const layer = Layer.effect(
         const purpose = request.kind === "primary"
           ? "session-primary"
           : request.kind === "generate"
-            ? "session-generate"
+            ? request.review ? "session-review" : "session-generate"
             : request.kind === "compaction" && request.manualCompaction ? "session-manual-compaction" : undefined
         if (model.providerID === ref.providerID && model.id === ref.id)
           return yield* resolver.resolveModel(selected.info, model.variant, purpose)

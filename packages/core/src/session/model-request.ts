@@ -35,6 +35,7 @@ import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "../app.js"
 import { Instructions } from "../instructions/index.js"
+import { CodexResponses } from "../integration/codex-responses.js"
 import { Permission } from "../permission.js"
 import { PluginHooks } from "../plugin/hooks.js"
 import { QuestionTool } from "../tool/plugin/question.js"
@@ -258,14 +259,15 @@ export const boundSelectionCurrent = Effect.fnUntraced(function* (
   store: SessionStore.Interface,
   input: Pick<Input, "session" | "model">,
 ) {
+  const recovery = input.model.boundPrimary ?? input.model.boundReview
+  if (!recovery) return false
   const current = yield* store.get(input.session.id)
   return (
     current !== undefined &&
     Equal.equals(current.model, input.session.model) &&
     current.agent === input.session.agent &&
     Equal.equals(current.location, input.session.location) &&
-    input.model.boundPrimary !== undefined &&
-    (yield* input.model.boundPrimary.catalogCurrent)
+    (yield* recovery.catalogCurrent)
   )
 })
 
@@ -391,9 +393,10 @@ export const layer = Layer.effect(
       const send: HttpMiddleware = (req, handler) =>
         Effect.gen(function* () {
           // A hook can publish a new selection while shaping or inspecting a follow-up.
-          if (input.boundFollowupSelection && !(yield* input.boundFollowupSelection))
-            return yield* Effect.fail(new Error("The bound compaction selection is no longer current"))
-          return yield* handler(req)
+          const selection = input.boundFollowupSelection
+          if (!selection) return yield* handler(req)
+          if (!(yield* selection)) return yield* Effect.fail(new Error("The bound Session selection is no longer current"))
+          return yield* handler(req).pipe(Effect.provideService(CodexResponses.SessionSelection, selection))
         })
       const http: StreamOptions["http"] = hasHttpHooks
         ? (req, handler) =>
@@ -422,8 +425,8 @@ export const layer = Layer.effect(
                 request: before.request,
                 response,
               })
-              if (kind === "compaction" && model.boundPrimary && after.response !== response)
-                return yield* Effect.fail(new Error("Automatic subscription compaction requires the original response"))
+              if (((kind === "compaction" && model.boundPrimary) || model.boundReview) && after.response !== response)
+                return yield* Effect.fail(new Error("Bound Session recovery requires the original response"))
               return HttpClientResponse.fromWeb(sent, after.response)
             })
         : input.boundFollowupSelection ? send : undefined

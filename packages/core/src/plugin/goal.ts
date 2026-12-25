@@ -5,6 +5,7 @@ import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionIdleBackground } from "@opencode/plugin/effect/session"
 import { Goal } from "@opencode/schema/goal"
 import { Session } from "@opencode/schema/session"
+import { SessionGenerate } from "../session/generate.js"
 import { isExactRootFallback } from "@opencode/util/session-title-fallback"
 import { Cause, Clock, DateTime, Duration, Effect, FiberMap, Option, Schema, Stream } from "effect"
 import CONTINUATION from "./goal/continuation.txt"
@@ -120,7 +121,18 @@ export const Plugin = define({
         wait:
           shells.length === 0 ? "" : '{"verdict":"wait","reason":"<the running shell whose result the goal needs>"}\n',
       })
+      let recovered = false
       const attempt = ctx.session.generate({ sessionID, prompt }).pipe(
+        Effect.provideService(SessionGenerate.Review, {
+          current: read(sessionID).pipe(Effect.map((latest) =>
+            latest?.id === goal.id && latest.status === "active" && latest.rounds === goal.rounds,
+          )),
+          claimRecovery: () => {
+            if (recovered) return false
+            recovered = true
+            return true
+          },
+        }),
         Effect.map((result) => {
           const verdict = parseVerdict(result.text)
           // "wait" is only offered while a shell runs; without one, nothing would wake the Session to judge again.
@@ -131,7 +143,7 @@ export const Plugin = define({
         Effect.catchIf(isContextOverflowFailure, () => Effect.succeed("overflow" as const)),
       )
       const first = yield* attempt
-      if (first !== undefined) return first
+      if (first !== undefined || recovered) return first
       return yield* attempt
     })
 

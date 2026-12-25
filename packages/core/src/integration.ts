@@ -690,7 +690,7 @@ const layer = Layer.effect(
             ))
           }),
           aliasRegistration.transport,
-          purpose === "session-primary",
+          purpose === "session-primary" || purpose === "session-review",
        )
       if (!binding) return yield* unavailable
       return binding

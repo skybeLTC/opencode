@@ -9,7 +9,10 @@ import type { Credential } from "../credential.js"
 
 export const baseURL = "https://chatgpt.com/backend-api/codex"
 const responsesPath = "/responses"
-export type Purpose = "stateless-text" | "session-primary" | "session-generate" | "session-manual-compaction"
+export type Purpose = "stateless-text" | "session-primary" | "session-generate" | "session-review" | "session-manual-compaction"
+export const SessionSelection = Context.Reference<Effect.Effect<boolean> | undefined>(
+  "@opencode/CodexResponses/SessionSelection", { defaultValue: () => undefined },
+)
 export const browserMethodID = IntegrationMethodID.make("chatgpt-browser")
 export const headlessMethodID = IntegrationMethodID.make("chatgpt-headless")
 
@@ -151,6 +154,12 @@ export function bind(
         const current = yield* admission
         if (!current || !current())
           return yield* Effect.fail(new Error("Bound Codex Responses credential changed before send"))
+        const selection = yield* SessionSelection
+        const admitted = selection
+          ? admission.pipe(Effect.flatMap((check) =>
+              check ? selection.pipe(Effect.map((ok) => ok ? check : undefined)) : Effect.succeed(undefined),
+            ))
+          : admission
         const run = Effect.runPromiseWith(yield* Effect.context())
         if (!claim()) return yield* Effect.fail(new Error("Bound Codex Responses already attempted this request"))
         const outbound = request.pipe(
@@ -164,7 +173,7 @@ export function bind(
           Effect.provideService(NoRedirect, true),
           Effect.provideService(RequestExecutor.CurrentTls, undefined),
           Effect.provideService(FetchAdmission, (fetch, signal) => run(
-            admission.pipe(Effect.flatMap((check) => Effect.tryPromise({
+            admitted.pipe(Effect.flatMap((check) => Effect.tryPromise({
               try: () => {
                 if (!check?.()) throw new Error("Bound Codex Responses credential changed before send")
                 return fetch()

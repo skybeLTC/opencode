@@ -582,6 +582,7 @@ const layer = Layer.effect(
           Effect.provideService(Database.Service, database),
           Effect.provideService(LLMClient.Service, llm),
           Effect.provideService(Bus.Service, bus),
+          Effect.provideService(SessionStore.Service, store),
         )
       }),
       command: Effect.fn("Session.command")(function* (input) {

@@ -27,13 +27,8 @@ export const Plugin = define({
       Effect.gen(function* () {
         if (event.options.textVerbosity !== undefined) return
         const model = yield* models.get(event.model.providerID, event.model.id)
-        if (!model) return
-        const id = openAIModelID(model)
-        if (!id || !supportsVerbosity(id)) return
-        if (model.settings?.textVerbosity !== undefined) return
-        const variant = model.variants.find((item) => item.id === event.model.variant)
-        if (variant?.settings?.textVerbosity !== undefined) return
-        event.options.textVerbosity = "low"
+        const verbosity = model && defaultVerbosity(model, event.model.variant)
+        if (verbosity !== undefined) event.options.textVerbosity = verbosity
       })
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)
@@ -41,6 +36,13 @@ export const Plugin = define({
     yield* ctx.session.hook("title", hook)
   }),
 } satisfies PluginInternal.InternalPlugin)
+
+export function defaultVerbosity(model: Model.Info, variantID?: Model.VariantID) {
+  const id = openAIModelID(model)
+  if (!id || !supportsVerbosity(id) || model.settings?.textVerbosity !== undefined) return
+  if (model.variants.find((item) => item.id === variantID)?.settings?.textVerbosity !== undefined) return
+  return "low" as const
+}
 
 function supportsVerbosity(id: string) {
   if (id.includes("gpt-6")) return true
