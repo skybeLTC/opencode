@@ -146,6 +146,7 @@ export interface Resolved {
   /** Automatic text compaction uses the exact model and credential selected for this primary call. */
   readonly boundPrimary?: BoundRecovery
   readonly boundReview?: BoundRecovery
+  readonly boundManual?: Pick<BoundRecovery, "catalogCurrent">
   /** Milliseconds without streamed data before a WebSocket exchange fails; `false` disables the limit. */
   readonly chunkTimeout?: number | false
 }
@@ -528,7 +529,7 @@ const loadBoundResponses = Effect.fnUntraced(function* (
   model: RuntimeInfo,
   binding: CodexResponses.Binding,
   dependencies: Dependencies,
-  reviewVerbosity?: "low",
+  nativeVerbosity?: "low",
 ) {
   const baseURL = model.settings?.baseURL ?? binding.baseURL
   const unsupported = () =>
@@ -560,7 +561,9 @@ const loadBoundResponses = Effect.fnUntraced(function* (
     return yield* unsupported()
   const http = OpenAIResponses.httpTransport
   const variant = runtime.options?.providerOptions
-  let reviewerVerbosity: "low" | undefined
+  // A threshold summary can precede the first chat. Pin the actual first wire value,
+  // including an omitted default, for both overflow and threshold recovery.
+  let first: { verbosity: string | undefined } | undefined
   return (kind: "original" | "manual-summary" | "auto-summary" | "rebuilt-primary") => {
     const followup = kind === "auto-summary" || kind === "rebuilt-primary"
     const summary = kind === "manual-summary" || kind === "auto-summary"
@@ -582,16 +585,18 @@ const loadBoundResponses = Effect.fnUntraced(function* (
       // Session hooks and history can change the variant after model resolution. Do not start
       // automatic recovery for a different effective variant or send a follow-up that changes it.
       const verbosity = input.body.text?.verbosity
-      const expectedVerbosity = variant?.textVerbosity ?? (followup ? reviewerVerbosity : undefined)
+      const matchesVerbosity = first
+        ? verbosity === first.verbosity
+        : verbosity === variant?.textVerbosity ||
+          (variant?.textVerbosity === undefined && verbosity === nativeVerbosity)
       atSelectedVariant =
         input.body.reasoning?.effort === variant?.reasoningEffort &&
         input.body.reasoning?.summary === variant?.reasoningSummary &&
         input.body.reasoning?.mode === variant?.reasoningMode &&
         input.body.reasoning?.context === variant?.reasoningContext &&
-        (verbosity === expectedVerbosity || (kind === "original" && expectedVerbosity === undefined &&
-          reviewVerbosity !== undefined && verbosity === reviewVerbosity)) &&
+        matchesVerbosity &&
         input.body.service_tier === variant?.serviceTier
-      if (kind === "original" && atSelectedVariant && verbosity === reviewVerbosity) reviewerVerbosity = reviewVerbosity
+      if (atSelectedVariant) first ??= { verbosity }
       if (followup && !atSelectedVariant)
         return Effect.fail(new AIError({
           reason: new InvalidRequestError({ message: "Bound automatic compaction cannot change the selected wire variant" }),
@@ -695,7 +700,7 @@ export const layer = Layer.effect(
     ) {
       const { provider, credential, runtimeInfo, guard } = yield* prepare(selected, variant, purpose)
       const bound = guard ? yield* loadBoundResponses(
-        runtimeInfo, guard, dependencies, purpose === "session-review" ? defaultVerbosity(selected, variant) : undefined,
+        runtimeInfo, guard, dependencies, defaultVerbosity(selected, variant),
       ) : undefined
       const attempt = bound?.(purpose === "session-manual-compaction" ? "manual-summary" : "original")
       const model = attempt?.model ?? (yield* fromCatalogModel(runtimeInfo, credential, dependencies))
@@ -724,7 +729,7 @@ export const layer = Layer.effect(
         ...(guard ? { boundResponses: true as const } : {}),
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
       }
-      if (!bound || !attempt || (purpose !== "session-primary" && purpose !== "session-review")) return resolved
+      if (!bound || !attempt) return resolved
       const catalogCurrent = Effect.gen(function* () {
         const current = yield* models.get(selected.providerID, selected.id)
         const currentProvider = yield* providers.get(selected.providerID)
@@ -734,6 +739,8 @@ export const layer = Layer.effect(
           isDeepStrictEqual(currentProvider, provider) &&
           models.catalogProvider(current)?.provider === currentProvider
       })
+      if (purpose === "session-manual-compaction") return { ...resolved, boundManual: { catalogCurrent } }
+      if (purpose !== "session-primary" && purpose !== "session-review") return resolved
       const bindCall = (call: typeof attempt): Resolved => {
         const recovery: BoundRecovery = {
           summary: () => bound("auto-summary").model,

@@ -259,15 +259,15 @@ export const boundSelectionCurrent = Effect.fnUntraced(function* (
   store: SessionStore.Interface,
   input: Pick<Input, "session" | "model">,
 ) {
-  const recovery = input.model.boundPrimary ?? input.model.boundReview
-  if (!recovery) return false
+  const binding = input.model.boundPrimary ?? input.model.boundReview ?? input.model.boundManual
+  if (!binding) return false
   const current = yield* store.get(input.session.id)
   return (
     current !== undefined &&
     Equal.equals(current.model, input.session.model) &&
     current.agent === input.session.agent &&
     Equal.equals(current.location, input.session.location) &&
-    (yield* recovery.catalogCurrent)
+    (yield* binding.catalogCurrent)
   )
 })
 

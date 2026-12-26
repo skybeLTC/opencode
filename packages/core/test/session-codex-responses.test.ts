@@ -6,10 +6,13 @@ import { Bus } from "@opencode/core/bus"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
 import { V1Migration } from "@opencode/core/database/v1-migration"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Integration } from "@opencode/core/integration"
 import { CodexResponses } from "@opencode/core/integration/codex-responses"
 import { Location } from "@opencode/core/location"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
 import { ModelResolver } from "@opencode/core/model-resolver"
 import { Plugin } from "@opencode/core/plugin"
@@ -18,6 +21,7 @@ import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
+import { Session } from "@opencode/core/session"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContext } from "@opencode/core/session/context"
 import { SessionEvent } from "@opencode/core/session/event"
@@ -31,7 +35,6 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionStore } from "@opencode/core/session/store"
 import { Tool } from "@opencode/core/tool"
 import { Money } from "@opencode/schema/money"
-import { Session } from "@opencode/schema/session"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { FSUtil } from "@opencode/util/fs-util"
@@ -39,7 +42,10 @@ import { Global } from "@opencode/util/global"
 import { sql } from "drizzle-orm"
 import { Clock, DateTime, Effect, Exit, Layer, Schema, type Scope, Stream } from "effect"
 import { codexTextModel, registerAliasOAuth } from "./fixture/codex-alias"
+import { tempGlobalLayer } from "./fixture/global"
 import { location } from "./fixture/location"
+import { offlineModels } from "./fixture/models"
+import { tmpdirScoped } from "./fixture/tmpdir"
 import { createLegacyTables } from "./fixture/v1-session-tables"
 import { it } from "./lib/effect"
 
@@ -242,6 +248,46 @@ const manualCompaction = Effect.fnUntraced(function* (origin: "fresh" | "migrate
 })
 
 describe("manual compaction for a persisted Codex alias", () => {
+  for (const mode of ["summary", "response", "switch", "retire", "redirect", "other-provider"] as const) {
+    it.effect(`manual hook: ${mode}`, () =>
+      scenario(CodexResponses.headlessMethodID, (state, sends) =>
+        Effect.gen(function* () {
+          const hooks = yield* PluginHooks.Service
+          const bus = yield* Bus.Service
+          const services = yield* Effect.context<Database.Service | Bus.Service>()
+          if (mode === "other-provider") yield* hooks.register("session", "experimental.model.resolve", (event) =>
+            Effect.sync(() => {
+              event.model = Model.Ref.make({ providerID: Provider.ID.openai, id: modelRef.id })
+            }),
+          )
+          if (mode === "summary") yield* hooks.register("session", "compaction", (event) =>
+            Effect.sync(() => { event.result = { summary } }),
+          )
+          if (mode === "response") yield* hooks.register("session", "http.response", (event) =>
+            Effect.sync(() => {
+              expect(event.request.headers.has("authorization")).toBe(false)
+              expect(event.request.headers.has("chatgpt-account-id")).toBe(false)
+              event.response = textResponse(summary)
+            }),
+          )
+          yield* hooks.register("session", "http.request", (event) => Effect.gen(function* () {
+            expect(event.request.headers.has("authorization")).toBe(false)
+            expect(event.request.headers.has("chatgpt-account-id")).toBe(false)
+            if (mode === "redirect") event.request = new Request("https://example.invalid/", event.request)
+            if (mode === "switch") yield* bus.publish(SessionEvent.ModelSelected, {
+              sessionID, model: Model.Ref.make({ providerID: Provider.ID.make("changed"), id: modelRef.id }),
+            })
+            if (mode === "retire")
+              yield* Credential.codexAliases.remove(state.saved.id).pipe(Effect.provide(services))
+          }))
+          const result = yield* manualCompaction()
+          expect(sends).toHaveLength(mode === "response" ? 1 : 0)
+          if (mode === "summary" || mode === "response") expect(result).toMatchObject({ status: "completed", summary })
+          else expect(result).toMatchObject({ status: "failed" })
+        }),
+      ),
+    )
+  }
   for (const origin of ["fresh", "migrated"] as const) it.effect(`${origin}: summarizes on the same account using bound text Responses, not native compaction`, () =>
     scenario(
       CodexResponses.headlessMethodID,
@@ -458,6 +504,117 @@ const overflowResponse = () => Response.json({ error: {
   code: "context_length_exceeded",
   message: `Synthetic raw provider diagnostic ${refreshedAccess} ${account}`,
 } }, { status: 400, headers: { "x-fixture-private": account } })
+
+const nativeHistory = Effect.fnUntraced(function* (sessionID: Session.ID, model: Model.ID) {
+  yield* Plugin.awaitActivation
+  const integrations = yield* Integration.Service
+  const methodID = CodexResponses.headlessMethodID
+  yield* registerAliasOAuth(integrations, methodID, () => Effect.die("unexpected refresh"), [
+    { ...codexTextModel(model), limit: catalog[0]!.limit, variants: catalog[0]!.variants },
+  ])
+  yield* Credential.codexAliases.create({
+    integrationID, label: integrationID,
+    value: Credential.OAuth.make({
+      type: "oauth", methodID, access, refresh: "fixture-refresh",
+      expires: (yield* Clock.currentTimeMillis) + 3_600_000, metadata: { accountID: account },
+    }),
+  })
+  const bus = yield* Bus.Service
+  const inbox = yield* SessionInbox.Service
+  for (const text of [" synthetic history".repeat(8_000), "Recent text"]) {
+    const id = SessionMessage.ID.create()
+    yield* inbox.admit({ sessionID, id, item: { type: "user", delivery: "steer", payload: { text } } })
+    yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: id })
+  }
+})
+
+describe("bound Session requests with native plugins active", () => {
+  for (const [mode, expected] of [
+    ["threshold", ["summary", "chat"]],
+    ["overflow", ["chat", "summary", "chat"]],
+    ["manual", ["summary"]],
+    ["no-default", ["summary", "chat"]],
+    ["changed", []],
+    ["deleted-on-summary", ["chat"]],
+    ["deleted-on-rebuild", ["summary"]],
+  ] as const) {
+    it.live(`uses the effective wire verbosity for ${mode}`, () => {
+      const id = mode === "no-default" ? Model.ID.make("fixture-other") : modelRef.id
+      const overflow = mode === "overflow" || mode === "deleted-on-summary"
+      const sends: Request[] = []
+      const fetch: LayerNodePlatform.Fetch = async (input, init) => {
+        const request = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init)
+        if (request.method === "GET" && new URL(request.url).hostname === "127.0.0.1")
+          return new Response(null, { status: 404 })
+        sends.push(request)
+        if (overflow && sends.length === 1) return overflowResponse()
+        return textResponse((await request.clone().text()).includes("You MUST use this format") ? summary : "OK")
+      }
+      const layer = AppNodeBuilder.build(
+        LayerNode.group([Session.node, SessionInbox.node, LocationServiceMap.node, Bus.node, Database.node]),
+        [
+          Global.node.replace(tempGlobalLayer),
+          offlineModels,
+          Watcher.node.replace(Watcher.configured({ enabled: false })),
+          LayerNodePlatform.httpFetch.replace(LayerNodePlatform.fetchLayer(fetch)),
+        ],
+      )
+      return Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped()
+        const sessions = yield* Session.Service
+        const locations = yield* LocationServiceMap.Service
+        const created = yield* sessions.create({
+          location: { directory: AbsolutePath.make(tmp.path) },
+          title: "Fixture chat",
+          agent: agentID,
+          model: Model.Ref.make({ providerID, id, variant }),
+        })
+        const sessionID = created.id
+        yield* Effect.gen(function* () {
+          yield* nativeHistory(sessionID, id)
+          const compaction = yield* SessionCompaction.Service
+          if (!overflow) yield* compaction.transform((editor) => editor.configure({ buffer: 175_000, keep: 512 }))
+          const hooks = yield* PluginHooks.Service
+          if (mode === "changed") yield* hooks.register("session", "compaction", (event) =>
+            Effect.sync(() => { event.options.textVerbosity = "high" }),
+          )
+          if (mode === "deleted-on-summary") yield* hooks.register("session", "compaction", (event) =>
+            Effect.sync(() => { delete event.options.textVerbosity }),
+          )
+          if (mode === "deleted-on-rebuild") yield* hooks.register("session", "context", (event) =>
+            Effect.sync(() => { delete event.options.textVerbosity }),
+          )
+          if (mode === "manual") yield* sessions.compact({ sessionID })
+          else yield* sessions.prompt({ sessionID, text: "New input" })
+          yield* sessions.wait(sessionID)
+          const bodies = yield* Effect.forEach(sends, (request) => Effect.promise(() => request.clone().json()))
+          const order = bodies.map((body) => JSON.stringify(body).includes("You MUST use this format") ? "summary" : "chat")
+          expect(order).toEqual([...expected])
+          for (const request of sends) {
+            expect(request.url).toBe(endpoint)
+            expect(request.headers.get("authorization")).toBe(`Bearer ${access}`)
+            expect(request.headers.get("chatgpt-account-id")).toBe(account)
+            expect(request.headers.get("session-id")).toBe(sessionID)
+          }
+          for (const body of bodies) {
+            expect(body).toMatchObject({ model: id, reasoning: { effort: "high" } })
+            if (mode === "no-default") expect(body).not.toHaveProperty("text.verbosity")
+            else expect(body).toMatchObject({ text: { verbosity: "low" } })
+          }
+          const messages = yield* sessions.messages({ sessionID })
+          expect(messages.filter((item) => item.type === "compaction")).toEqual([
+            expect.objectContaining(mode === "changed" || mode === "deleted-on-summary"
+              ? { status: "failed" } : { status: "completed", summary }),
+          ])
+          if (expected.length >= 2) {
+            expect(JSON.stringify(bodies.at(-1))).toContain("synthetic summary")
+            expect(JSON.stringify(bodies.at(-1))).toContain("New input")
+          }
+        }).pipe(Effect.provide(locations.get(created.location)))
+      }).pipe(Effect.provide(layer))
+    })
+  }
+})
 
 describe("bound overflow stops closed", () => {
   for (const mode of ["disabled", "generic", "oversized-diagnostic", "hook", "partial"] as const) {
