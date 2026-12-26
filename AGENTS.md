@@ -5,6 +5,7 @@
 
 ## Plugin-first design and compatibility
 
+- Preserve upstream behavior and extension points, including plugin hooks, OAuth, compaction, and Goal. Compare the target release, the previous fork, and the candidate. Fix regressions introduced by the fork and test evidence gaps. A stricter local specification alone is not a reason to restrict native behavior. If correctness, security, or a user requirement genuinely conflicts with it, document the evidence and trade-offs before choosing the narrowest necessary exception.
 - Before adding or changing a feature, or migrating or upgrading a customization, check whether the target version's native behavior already meets the contract. Use it directly when it does. If implementation is needed, evaluate each capability in this order:
   1. Use the existing native plugin APIs, configuration, loader, and lifecycle without changing Core.
   2. If those APIs are insufficient, add only the necessary general-purpose Core capability and keep as much feature-specific logic as possible in the plugin. Keep using the native plugin mechanisms; do not add a feature-specific loader or lifecycle.
