@@ -1,11 +1,13 @@
 import { expect, spyOn } from "bun:test"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
+import { eq } from "drizzle-orm"
 import { Clock, Deferred, Effect, Fiber, Layer, Schedule } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Credential } from "@opencode/core/credential"
+import { CredentialTable } from "@opencode/core/credential/sql"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Watcher } from "@opencode/core/filesystem/watcher"
@@ -19,6 +21,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { FetchAdmission } from "@opencode/util/effect/app-node-platform"
+import { EffectFlock } from "@opencode/util/effect-flock"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { Hash } from "@opencode/util/hash"
@@ -134,7 +137,7 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
       }
     })
     if (mode !== "project-only") yield* writeAuthority(true)
-    const layer = AppNodeBuilder.build(LayerNode.group([Bus.node, Database.node, LocationServiceMap.node]), [
+    const layer = AppNodeBuilder.build(LayerNode.group([Bus.node, Database.node, EffectFlock.node, LocationServiceMap.node]), [
       Global.node.replace(tempGlobalLayer),
       Config.node.replace(Config.configured({ file: overlay, system: false })),
       Watcher.node.replace(Watcher.configured({ enabled: false })),
@@ -427,6 +430,185 @@ test("keeps an already-issued refresh rotation without granting a new send after
     )
   }),
 )
+
+const token = (id: string, nested?: string, organizations?: unknown[]) =>
+  `fixture.${Buffer.from(JSON.stringify({
+    chatgpt_account_id: id,
+    "https://api.openai.com/auth": { chatgpt_account_id: nested },
+    organizations,
+  })).toString("base64url")}.fixture`
+
+const owner = "fixture-account"
+const rotated = "fixture-rotated-refresh"
+const opaque = "fixture-opaque"
+const success = { access_token: token(owner), refresh_token: rotated, expires_in: 3600 }
+const initial = Credential.OAuth.make({
+  type: "oauth", methodID: native, access: secret, refresh: "fixture-original-refresh",
+  expires: 1, metadata: { accountID: owner },
+})
+
+function exchange() {
+  return Effect.gen(function* () {
+    const setup = yield* fixture("approved")
+    setup.a.finishSetup.resolve()
+    const started = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<Response>()
+    const requests: string[] = []
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (
+      input: Request | string | URL, init?: RequestInit,
+    ) => {
+      const request = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init)
+      if (request.url !== "https://auth.openai.com/oauth/token" || request.method !== "POST")
+        return new Response(null, { status: 404 })
+      const body = new URLSearchParams(await request.text())
+      requests.push(`${body.get("grant_type")}:${body.get("refresh_token")}`)
+      started.resolve()
+      return reply.promise
+    }, { preconnect: globalThis.fetch.preconnect }))
+    yield* Effect.addFinalizer(() => Effect.sync(() => fetch.mockRestore()))
+    const finish = setup.finish.pipe(Effect.andThen(Effect.sync(() => reply.resolve(new Response(null, { status: 403 })))))
+    const begin = Effect.gen(function* () {
+      const first = yield* setup.first
+      yield* first.plugins.awaitActivation
+      // Start inside the refresh window but before expiry. Expiry must not mask a stale-grant fallback.
+      const value = Credential.OAuth.make({ ...initial, expires: (yield* Clock.currentTimeMillis) + 60_000 })
+      const saved = yield* Credential.codexAliases.create({ integrationID: account, label: account, value })
+      const binding = yield* bind(first.integration, saved.id).pipe(Effect.result, Effect.forkScoped({ startImmediately: true }))
+      yield* Effect.promise(() => started.promise)
+      const settle = (response: object) => Effect.gen(function* () {
+        reply.resolve(Response.json(response))
+        const result = yield* Fiber.join(binding)
+        expect(requests).toEqual([`refresh_token:${initial.refresh}`])
+        return result
+      })
+      return { saved, settle }
+    })
+    return { layer: setup.layer, finish, begin, first: setup.first, reply }
+  })
+}
+
+test("ordinary native OpenAI refresh keeps upstream claim precedence and lifetime defaults", () =>
+  Effect.gen(function* () {
+    const scenario = yield* exchange()
+    yield* Effect.gen(function* () {
+      const first = yield* scenario.first
+      yield* first.plugins.awaitActivation
+      const method = yield* first.integration.nativeOAuth(openai, native)
+      if (!method?.refresh) return yield* Effect.die("Missing native refresh")
+      scenario.reply.resolve(Response.json({
+        id_token: token(owner, "other"), access_token: opaque, refresh_token: rotated,
+      }))
+      const start = yield* Clock.currentTimeMillis
+      const next = yield* method.refresh(initial)
+      expect(next.metadata?.accountID).toBe(owner)
+      expect(next.expires).toBeGreaterThanOrEqual(start + 3_600_000)
+      expect(next.expires).toBeLessThanOrEqual((yield* Clock.currentTimeMillis) + 3_600_000)
+    }).pipe(Effect.ensuring(scenario.finish), Effect.provide(scenario.layer))
+  }),
+)
+
+for (const [name, response, outcome] of [
+  ["matching claims", success, "usable"],
+  ["unchanged refresh token", { ...success, refresh_token: initial.refresh }, "usable"],
+  ["opaque with ID", { ...success, id_token: token(owner), access_token: opaque }, "usable"],
+  ["opaque without claims", { ...success, access_token: opaque }, "usable"],
+  ["no lifetime", { access_token: opaque, refresh_token: rotated }, "usable"],
+  ["wrong bearer", { ...success, access_token: token("other") }, "discard"],
+  ["ID versus bearer", { ...success, id_token: token(owner), access_token: token("other") }, "discard"],
+  ["wrong ID", { ...success, id_token: token("other") }, "discard"],
+  ["conflicting bearer fields", { ...success, access_token: token(owner, "other") }, "discard"],
+  ["conflicting ID fields", { ...success, id_token: token(owner, "other") }, "discard"],
+  ["wrong ID with unrelated organization fields", { ...success, id_token: token("other", undefined, [{}]) }, "discard"],
+  ["zero lifetime", { ...success, expires_in: 0 }, "rotation"],
+  ["negative lifetime", { ...success, expires_in: -1 }, "rotation"],
+  ["malformed lifetime", { ...success, expires_in: "invalid" }, "rotation"],
+  ["null lifetime", { ...success, expires_in: null }, "rotation"],
+  ["boolean lifetime", { ...success, expires_in: true }, "rotation"],
+  ["out-of-range lifetime", { ...success, expires_in: Number.MAX_SAFE_INTEGER }, "rotation"],
+] as const) {
+  test(`native delegated refresh: ${name} (${outcome})`, () => Effect.gen(function* () {
+    const scenario = yield* exchange()
+    yield* Effect.gen(function* () {
+      const { saved, settle } = yield* scenario.begin
+      const result = yield* settle(response)
+      const row = yield* Credential.codexAliases.get(account)
+      if (outcome === "discard") {
+        expect(result._tag).toBe("Failure")
+        expect(row).toEqual(saved)
+        return
+      }
+      expect(row).toMatchObject({
+        id: saved.id, value: { methodID: native, refresh: response.refresh_token, metadata: initial.metadata },
+      })
+      if (row?.value.type !== "oauth") return yield* Effect.die("Missing OAuth grant")
+      expect(Credential.expiring(row.value, yield* Clock.currentTimeMillis, 0)).toBe(outcome === "rotation")
+      if (outcome === "rotation") {
+        expect(result._tag).toBe("Failure")
+        return
+      }
+      if (result._tag !== "Success") return yield* Effect.die("Expected model binding")
+      let sends = 0
+      yield* result.success.bind(wire)(wire, (request) => Effect.sync(() => {
+        sends++
+        expect(request.headers.authorization).toBe(`Bearer ${response.access_token}`)
+        expect(request.headers["chatgpt-account-id"]).toBe(owner)
+        return HttpClientResponse.fromWeb(request, new Response(null, { status: 401 }))
+      }))
+      expect(sends).toBe(1)
+    }).pipe(Effect.ensuring(scenario.finish), Effect.provide(scenario.layer))
+  }))
+}
+
+for (const change of ["owner", "version", "method", "grant", "delete", "rename"] as const) {
+  test(`native delegated refresh concurrent with ${change}`, () => Effect.gen(function* () {
+    const scenario = yield* exchange()
+    yield* Effect.gen(function* () {
+      const { saved, settle } = yield* scenario.begin
+      const db = (yield* Database.Service).db
+      if (change === "rename") {
+        const to = Integration.ID.make("fixture-renamed")
+        const rename = yield* Credential.codexAliases.rename({
+          id: saved.id, from: account, to, check: () => Effect.void,
+        }).pipe(Effect.forkScoped({ startImmediately: true }))
+        const result = yield* settle(success)
+        expect(yield* Fiber.join(rename)).toBe(true)
+        expect(yield* Credential.codexAliases.get(account)).toBeUndefined()
+        expect(yield* Credential.codexAliases.get(to)).toMatchObject({ value: { refresh: rotated } })
+        if (result._tag === "Success") {
+          const sent = yield* result.success.bind(wire)(wire, () => Effect.die("Used the old name")).pipe(Effect.result)
+          expect(sent._tag).toBe("Failure")
+        }
+        return
+      }
+      const row = db.select().from(CredentialTable).where(eq(CredentialTable.id, saved.id))
+      if (change === "delete") yield* Credential.codexAliases.remove(saved.id)
+      else yield* db.update(CredentialTable).set(
+        change === "owner" ? { owner_id: null } :
+        change === "version" ? { time_updated: 1 } :
+        change === "method" ? { value: { ...initial, methodID: CodexResponses.browserMethodID } } :
+        { value: { ...initial, access: "fixture-replacement", refresh: "fixture-replacement",
+          expires: (yield* Clock.currentTimeMillis) + 3_600_000 } },
+      ).where(eq(CredentialTable.id, saved.id)).run()
+      const before = yield* row.get()
+      const result = yield* settle(success)
+      expect(yield* row.get()).toEqual(before)
+      let sends = 0
+      if (result._tag === "Success") {
+        yield* result.success.bind(wire)(wire, (request) => Effect.gen(function* () {
+          const admit = yield* FetchAdmission
+          if (!admit) return yield* Effect.die("Missing final admission")
+          const response = yield* Effect.tryPromise(() => admit(async () => {
+            sends++
+            return new Response(null, { status: 401 })
+          }))
+          return HttpClientResponse.fromWeb(request, response)
+        })).pipe(Effect.result)
+      }
+      expect(sends).toBe(0)
+      expect(result._tag).toBe("Failure")
+    }).pipe(Effect.ensuring(scenario.finish), Effect.provide(scenario.layer))
+  }))
+}
 
 for (const mode of ["setup-fails", "project-only"] as const) {
   test(`does not publish managed OAuth for ${mode}`, () =>

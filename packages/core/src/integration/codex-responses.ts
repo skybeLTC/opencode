@@ -36,9 +36,27 @@ const decodeClaims = Schema.decodeUnknownOption(
   ),
 )
 
-function claimsFrom(token: string | undefined) {
+function payload(token: string | undefined) {
   const part = token?.split(".")[1]
-  return part ? Option.getOrUndefined(decodeClaims(Buffer.from(part, "base64url").toString())) : undefined
+  return part ? Buffer.from(part, "base64url").toString() : undefined
+}
+
+function claimsFrom(token: string | undefined) {
+  const text = payload(token)
+  return text ? Option.getOrUndefined(decodeClaims(text)) : undefined
+}
+
+// An opaque token carries no additional evidence. For delegated refresh, check every
+// explicit account field independently of the shape of unrelated organization data.
+const Fields = Schema.Record(Schema.String, Schema.Unknown)
+const decodeFields = Schema.decodeUnknownOption(Schema.fromJsonString(Fields))
+export function contradictsAccount(token: string | undefined, expected: unknown) {
+  const text = payload(token)
+  const fields = text && Option.getOrUndefined(decodeFields(text))
+  if (!fields) return false
+  const auth = fields["https://api.openai.com/auth"]
+  const nested = Schema.is(Fields)(auth) ? auth.chatgpt_account_id : undefined
+  return [fields.chatgpt_account_id, nested].some((id) => typeof id === "string" && id !== expected)
 }
 
 const explicitAccount = (claims: ReturnType<typeof claimsFrom>) =>

@@ -75,7 +75,8 @@ export interface Interface {
   /**
    * Refreshes a stored OAuth credential and saves the result. Every process and Location sharing the database
    * refreshes a credential one at a time. Callers for the same integration and method share the running refresh,
-   * including its failure. If `stale` is false or the grant changed during refresh, the stored grant wins.
+   * including its failure. If `stale` is false, the stored grant wins. A concurrent change during refresh
+   * returns the stored grant for ordinary logins, but no send authority for a bound subscription.
    * Resolves undefined if the row is missing or no longer belongs to the selected integration and OAuth method.
    */
   readonly refresh: (
@@ -405,7 +406,9 @@ const layer = Layer.effect(
                 credentialID: id,
                 reason: "changed_meanwhile",
               })
-              return result.value
+              // A discarded alias rotation cannot authorize this request with either the old
+              // still-live access token or the replacement grant that won the race.
+              return input.binding.codexAlias ? undefined : result.value
             }
             yield* bus.publish(
               Event.Updated,

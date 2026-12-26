@@ -358,10 +358,21 @@ function refresh(methodID: Integration.MethodID, value: Pick<Credential.OAuth, "
       client_id: clientID,
     }).toString(),
   }).pipe(
-    Effect.map((tokens) => {
-      const next = credential(methodID, tokens)
+    Effect.flatMap((tokens) => Effect.gen(function* () {
+      const delegated = yield* NativeOAuthAdmission
+      // Only the native exchange still has both tokens. Do not let claim precedence
+      // hide contradictory account IDs from the delegated grant's owner check.
+      if (delegated && [tokens.id_token, tokens.access_token].some((token) =>
+        CodexResponses.contradictsAccount(token, value.metadata?.accountID)))
+        return yield* Effect.fail(new Error("Conflicting OAuth account claims"))
+      const seconds = tokens.expires_in
+      // Missing lifetime keeps the native default. An unusable lifetime must not
+      // discard a same-account rotation or turn into a usable access credential.
+      const invalid = delegated && seconds !== undefined &&
+        (!Number.isSafeInteger(seconds) || seconds < 0 || !Number.isSafeInteger(Date.now() + seconds * 1000))
+      const next = credential(methodID, invalid ? { ...tokens, expires_in: 0 } : tokens)
       return Credential.OAuth.make({ ...next, metadata: next.metadata ?? value.metadata })
-    }),
+    })),
   )
 }
 

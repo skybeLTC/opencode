@@ -183,7 +183,7 @@ it.effect("discards a rotation when the original alias row version changed witho
     yield* Deferred.await(started)
     yield* database.db.update(CredentialTable).set({ time_updated: 42 }).where(eq(CredentialTable.id, original.id)).run()
     yield* Deferred.succeed(release, undefined)
-    expect(yield* Fiber.join(refresh)).toEqual(value)
+    expect(yield* Fiber.join(refresh)).toBeUndefined()
     expect(yield* Credential.codexAliases.get(integrationID)).toEqual(original)
   }),
 )
