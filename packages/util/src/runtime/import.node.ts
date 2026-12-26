@@ -17,6 +17,14 @@ export async function importModule(specifier: string) {
   return Object.assign({}, module, exports)
 }
 
+// Resolve from a module instantiated by Node's ESM loader. The bundled SEA entry
+// does not always expose import.meta.resolve; a require-based resolver would
+// pick a package's "require" export instead of its server "import" export.
+const resolver = await importModule("data:text/javascript,export%20default%20import.meta.resolve")
+if (typeof resolver !== "object" || resolver === null || !("default" in resolver) ||
+  typeof resolver.default !== "function") throw new Error("Node's ESM module resolver is unavailable")
+const resolveESM = resolver.default
+
 export function resolveModule(specifier: string, directory: string) {
   // Node only accepts import.meta.resolve's parent URL behind an experimental
   // flag. Scope this synchronous resolution to the caller's package directory
@@ -28,7 +36,8 @@ export function resolveModule(specifier: string, directory: string) {
   })
   try {
     const resolve = (target: string) => {
-      const resolved = import.meta.resolve(path.isAbsolute(target) ? pathToFileURL(target).href : target)
+      const resolved: unknown = resolveESM(path.isAbsolute(target) ? pathToFileURL(target).href : target)
+      if (typeof resolved !== "string") throw new Error("Node's ESM module resolver did not return a URL")
       if (resolved.startsWith("file:")) statSync(new URL(resolved))
       return resolved
     }
