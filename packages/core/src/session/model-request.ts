@@ -259,7 +259,7 @@ export const boundSelectionCurrent = Effect.fnUntraced(function* (
   store: SessionStore.Interface,
   input: Pick<Input, "session" | "model">,
 ) {
-  const binding = input.model.boundPrimary ?? input.model.boundReview ?? input.model.boundManual
+  const binding = input.model.boundPrimary ?? input.model.boundReview
   if (!binding) return false
   const current = yield* store.get(input.session.id)
   return (

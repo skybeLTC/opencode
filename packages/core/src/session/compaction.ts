@@ -945,8 +945,7 @@ export const layer = Layer.effect(
         messages: base.messages,
         webSocket,
         inputTokens: { measured: budget, estimated: 0 },
-        // A manual hook may supply its own summary. Check the selection only if the host sends.
-        boundFollowupSelection: reviewCurrent ?? (context.model.boundPrimary || context.model.boundManual
+        boundFollowupSelection: reviewCurrent ?? (context.model.boundPrimary
           ? SessionModelRequest.boundSelectionCurrent(store, context)
           : undefined),
       })

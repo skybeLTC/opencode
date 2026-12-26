@@ -146,7 +146,6 @@ export interface Resolved {
   /** Automatic text compaction uses the exact model and credential selected for this primary call. */
   readonly boundPrimary?: BoundRecovery
   readonly boundReview?: BoundRecovery
-  readonly boundManual?: Pick<BoundRecovery, "catalogCurrent">
   /** Milliseconds without streamed data before a WebSocket exchange fails; `false` disables the limit. */
   readonly chunkTimeout?: number | false
 }
@@ -546,13 +545,13 @@ const loadBoundResponses = Effect.fnUntraced(function* (
     model.settings?.transport === "websocket" ||
     model.settings?.compaction?.type === "native" ||
     model.settings?.contextManagement !== undefined ||
-    model.body !== undefined ||
+    Object.keys(model.body ?? {}).length > 0 ||
     model.settings?.tls !== undefined ||
     hasConfiguredAuth(model)
   )
     return yield* unsupported()
   const runtime = yield* fromCatalogModel(
-    { ...model, settings: { ...model.settings, baseURL, apiKey: false } },
+    { ...model, body: undefined, settings: { ...model.settings, baseURL, apiKey: false } },
     undefined,
     dependencies,
   )
@@ -590,7 +589,9 @@ const loadBoundResponses = Effect.fnUntraced(function* (
         : verbosity === variant?.textVerbosity ||
           (variant?.textVerbosity === undefined && verbosity === nativeVerbosity)
       atSelectedVariant =
-        input.body.reasoning?.effort === variant?.reasoningEffort &&
+        // Responses can freeze the top-level effort and encode the effective
+        // option as a configuration_update. Compare the protocol's merged input.
+        input.request.providerOptions?.reasoningEffort === variant?.reasoningEffort &&
         input.body.reasoning?.summary === variant?.reasoningSummary &&
         input.body.reasoning?.mode === variant?.reasoningMode &&
         input.body.reasoning?.context === variant?.reasoningContext &&
@@ -654,15 +655,18 @@ export const layer = Layer.effect(
       const aliasOrigin = Provider.codexAliasOrigin(origin)
       const provider = yield* providers.get(selected.providerID)
       const integrationID = provider?.integrationID ?? Integration.ID.make(selected.providerID)
+      // A protected definition pins both the immutable catalog and its credential.
+      // Use the same identity check for recovery and the sender.
+      const recheckCatalog = aliasOrigin !== undefined && origin
+        ? providers.snapshot().pipe(Effect.map((current) => current.records.get(selected.providerID) === origin))
+        : undefined
       const guard = yield* integrations.codexResponses({
         providerID: selected.providerID,
         integrationID,
         purpose,
         aliasOrigin,
         catalogCurrent: origin !== undefined && origin.provider === provider,
-        ...(aliasOrigin && origin ? {
-          recheckCatalog: providers.snapshot().pipe(Effect.map((current) => current.records.get(selected.providerID) === origin)),
-        } : {}),
+        recheckCatalog,
       })
       if (origin && origin.provider !== provider) {
         // An unrelated catalog rebuild need not reject an ordinary request, but do not combine
@@ -691,14 +695,14 @@ export const layer = Layer.effect(
         ...selectedVariant,
         settings: Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings)),
       }
-      return { provider, credential, runtimeInfo, guard }
+      return { provider, credential, runtimeInfo, guard, recheckCatalog }
     })
     const load = Effect.fn("ModelResolver.resolveModel")(function* (
       selected: Info,
       variant?: VariantID,
       purpose?: CodexResponses.Purpose,
     ) {
-      const { provider, credential, runtimeInfo, guard } = yield* prepare(selected, variant, purpose)
+      const { provider, credential, runtimeInfo, guard, recheckCatalog } = yield* prepare(selected, variant, purpose)
       const bound = guard ? yield* loadBoundResponses(
         runtimeInfo, guard, dependencies, defaultVerbosity(selected, variant),
       ) : undefined
@@ -729,22 +733,12 @@ export const layer = Layer.effect(
         ...(guard ? { boundResponses: true as const } : {}),
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
       }
-      if (!bound || !attempt) return resolved
-      const catalogCurrent = Effect.gen(function* () {
-        const current = yield* models.get(selected.providerID, selected.id)
-        const currentProvider = yield* providers.get(selected.providerID)
-        return current !== undefined &&
-          currentProvider !== undefined &&
-          isDeepStrictEqual(current, selected) &&
-          isDeepStrictEqual(currentProvider, provider) &&
-          models.catalogProvider(current)?.provider === currentProvider
-      })
-      if (purpose === "session-manual-compaction") return { ...resolved, boundManual: { catalogCurrent } }
-      if (purpose !== "session-primary" && purpose !== "session-review") return resolved
+      if (!bound || !attempt || !recheckCatalog || (purpose !== "session-primary" && purpose !== "session-review"))
+        return resolved
       const bindCall = (call: typeof attempt): Resolved => {
         const recovery: BoundRecovery = {
           summary: () => bound("auto-summary").model,
-          catalogCurrent,
+          catalogCurrent: recheckCatalog,
           overflowed: call.overflowed,
           rebuild: () => bindCall(bound("rebuilt-primary")),
         }

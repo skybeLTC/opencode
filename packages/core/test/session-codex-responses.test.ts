@@ -41,7 +41,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { sql } from "drizzle-orm"
 import { Clock, DateTime, Effect, Exit, Layer, Schema, type Scope, Stream } from "effect"
-import { codexTextModel, registerAliasOAuth } from "./fixture/codex-alias"
+import { codexTextModel, registerAliasOAuth, wireEffort } from "./fixture/codex-alias"
 import { tempGlobalLayer } from "./fixture/global"
 import { location } from "./fixture/location"
 import { offlineModels } from "./fixture/models"
@@ -248,13 +248,11 @@ const manualCompaction = Effect.fnUntraced(function* (origin: "fresh" | "migrate
 })
 
 describe("manual compaction for a persisted Codex alias", () => {
-  for (const mode of ["summary", "response", "switch", "retire", "redirect", "other-provider"] as const) {
+  for (const mode of ["summary", "response", "redirect", "other-provider"] as const) {
     it.effect(`manual hook: ${mode}`, () =>
-      scenario(CodexResponses.headlessMethodID, (state, sends) =>
+      scenario(CodexResponses.headlessMethodID, (_state, sends) =>
         Effect.gen(function* () {
           const hooks = yield* PluginHooks.Service
-          const bus = yield* Bus.Service
-          const services = yield* Effect.context<Database.Service | Bus.Service>()
           if (mode === "other-provider") yield* hooks.register("session", "experimental.model.resolve", (event) =>
             Effect.sync(() => {
               event.model = Model.Ref.make({ providerID: Provider.ID.openai, id: modelRef.id })
@@ -270,15 +268,10 @@ describe("manual compaction for a persisted Codex alias", () => {
               event.response = textResponse(summary)
             }),
           )
-          yield* hooks.register("session", "http.request", (event) => Effect.gen(function* () {
+          yield* hooks.register("session", "http.request", (event) => Effect.sync(() => {
             expect(event.request.headers.has("authorization")).toBe(false)
             expect(event.request.headers.has("chatgpt-account-id")).toBe(false)
             if (mode === "redirect") event.request = new Request("https://example.invalid/", event.request)
-            if (mode === "switch") yield* bus.publish(SessionEvent.ModelSelected, {
-              sessionID, model: Model.Ref.make({ providerID: Provider.ID.make("changed"), id: modelRef.id }),
-            })
-            if (mode === "retire")
-              yield* Credential.codexAliases.remove(state.saved.id).pipe(Effect.provide(services))
           }))
           const result = yield* manualCompaction()
           expect(sends).toHaveLength(mode === "response" ? 1 : 0)
@@ -505,12 +498,21 @@ const overflowResponse = () => Response.json({ error: {
   message: `Synthetic raw provider diagnostic ${refreshedAccess} ${account}`,
 } }, { status: 400, headers: { "x-fixture-private": account } })
 
-const nativeHistory = Effect.fnUntraced(function* (sessionID: Session.ID, model: Model.ID) {
+const nativeHistory = Effect.fnUntraced(function* (sessionID: Session.ID, model: Model.ID, mode: string) {
   yield* Plugin.awaitActivation
   const integrations = yield* Integration.Service
   const methodID = CodexResponses.headlessMethodID
+  const variants = catalog[0]!.variants.map((item) => {
+    if (mode === "explicit") return { ...item, settings: { ...item.settings, textVerbosity: "high" } }
+    if (mode === "empty-overlays") return { ...item, headers: {}, body: {} }
+    if (mode === "nonempty-body") return { ...item, body: { conversation: "not-allowed" } }
+    return item
+  })
+  if (mode.startsWith("switch-")) variants.push({
+    id: Model.VariantID.make("low"), settings: { reasoningEffort: "low" },
+  })
   yield* registerAliasOAuth(integrations, methodID, () => Effect.die("unexpected refresh"), [
-    { ...codexTextModel(model), limit: catalog[0]!.limit, variants: catalog[0]!.variants },
+    { ...codexTextModel(model), limit: catalog[0]!.limit, variants },
   ])
   yield* Credential.codexAliases.create({
     integrationID, label: integrationID,
@@ -534,13 +536,19 @@ describe("bound Session requests with native plugins active", () => {
     ["overflow", ["chat", "summary", "chat"]],
     ["manual", ["summary"]],
     ["no-default", ["summary", "chat"]],
+    ["explicit", ["summary", "chat"]],
+    ["switch-overflow", ["chat", "summary", "chat"]],
+    ["switch-threshold", ["summary", "chat"]],
+    ["switch-hook", []],
+    ["empty-overlays", ["summary", "chat"]],
+    ["nonempty-body", []],
     ["changed", []],
     ["deleted-on-summary", ["chat"]],
     ["deleted-on-rebuild", ["summary"]],
   ] as const) {
     it.live(`uses the effective wire verbosity for ${mode}`, () => {
       const id = mode === "no-default" ? Model.ID.make("fixture-other") : modelRef.id
-      const overflow = mode === "overflow" || mode === "deleted-on-summary"
+      const overflow = mode === "overflow" || mode === "deleted-on-summary" || mode === "switch-overflow"
       const sends: Request[] = []
       const fetch: LayerNodePlatform.Fetch = async (input, init) => {
         const request = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init)
@@ -571,12 +579,18 @@ describe("bound Session requests with native plugins active", () => {
         })
         const sessionID = created.id
         yield* Effect.gen(function* () {
-          yield* nativeHistory(sessionID, id)
+          yield* nativeHistory(sessionID, id, mode)
+          if (mode.startsWith("switch-")) yield* sessions.switchModel({
+            sessionID, model: Model.Ref.make({ providerID, id, variant: Model.VariantID.make("low") }),
+          })
           const compaction = yield* SessionCompaction.Service
           if (!overflow) yield* compaction.transform((editor) => editor.configure({ buffer: 175_000, keep: 512 }))
           const hooks = yield* PluginHooks.Service
           if (mode === "changed") yield* hooks.register("session", "compaction", (event) =>
             Effect.sync(() => { event.options.textVerbosity = "high" }),
+          )
+          if (mode === "switch-hook") yield* hooks.register("session", "compaction", (event) =>
+            Effect.sync(() => { event.options.reasoningEffort = "high" }),
           )
           if (mode === "deleted-on-summary") yield* hooks.register("session", "compaction", (event) =>
             Effect.sync(() => { delete event.options.textVerbosity }),
@@ -589,6 +603,10 @@ describe("bound Session requests with native plugins active", () => {
           yield* sessions.wait(sessionID)
           const bodies = yield* Effect.forEach(sends, (request) => Effect.promise(() => request.clone().json()))
           const order = bodies.map((body) => JSON.stringify(body).includes("You MUST use this format") ? "summary" : "chat")
+          if (mode === "switch-overflow") {
+            expect(bodies[0]).toMatchObject({ reasoning: { effort: "high" } })
+            expect(wireEffort(bodies[0])).toBe("low")
+          }
           expect(order).toEqual([...expected])
           for (const request of sends) {
             expect(request.url).toBe(endpoint)
@@ -597,13 +615,18 @@ describe("bound Session requests with native plugins active", () => {
             expect(request.headers.get("session-id")).toBe(sessionID)
           }
           for (const body of bodies) {
-            expect(body).toMatchObject({ model: id, reasoning: { effort: "high" } })
+            expect(body).toMatchObject({ model: id })
+            expect(wireEffort(body)).toBe(mode.startsWith("switch-") ? "low" : "high")
             if (mode === "no-default") expect(body).not.toHaveProperty("text.verbosity")
-            else expect(body).toMatchObject({ text: { verbosity: "low" } })
+            else expect(body).toMatchObject({ text: { verbosity: mode === "explicit" ? "high" : "low" } })
           }
           const messages = yield* sessions.messages({ sessionID })
+          if (mode === "nonempty-body") {
+            expect(messages.some((item) => item.type === "compaction")).toBe(false)
+            return
+          }
           expect(messages.filter((item) => item.type === "compaction")).toEqual([
-            expect.objectContaining(mode === "changed" || mode === "deleted-on-summary"
+            expect.objectContaining(mode === "changed" || mode === "deleted-on-summary" || mode === "switch-hook"
               ? { status: "failed" } : { status: "completed", summary }),
           ])
           if (expected.length >= 2) {

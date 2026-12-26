@@ -64,7 +64,7 @@ type Options = {
   readonly fabricateOverflow?: true
   readonly replaceSummary?: true
   readonly refuseBeforeFirstReview?: true
-  readonly change?: { readonly at: Boundary; readonly selection: "switch" | "retire" }
+  readonly change?: { readonly at: Boundary; readonly selection: "switch" | "retire" | "pause" }
   readonly expected: readonly Purpose[]
   readonly completed?: true
 }
@@ -214,6 +214,8 @@ function scenario(options: Options) {
             sessionID: session.id,
             model: Model.Ref.make({ ...model, providerID: Provider.ID.make(another) }),
           })
+        } else if (options.change?.selection === "pause") {
+          yield* sessions.command({ sessionID: session.id, command: "goal", text: "pause" })
         } else yield* registration.dispose
         yield* Deferred.succeed(release, undefined)
       }
@@ -264,7 +266,7 @@ it.live("does not compact a fabricated reviewer overflow", () =>
 it.live("does not retry a bound review after a hook replaces the provider summary", () =>
   scenario({ overflow: "once", replaceSummary: true, expected: ["primary", "review", "summary"] }),
 )
-for (const selection of ["switch", "retire"] as const) {
+for (const selection of ["switch", "retire", "pause"] as const) {
   for (const at of ["review-response", "summary-request", "review-retry", "review-dispatch"] as const) {
     it.live(`blocks managed Goal follow-up after ${selection} at ${at}`, () =>
       scenario({
