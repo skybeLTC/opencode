@@ -369,9 +369,11 @@ const layer = Layer.effect(
           model: input.model,
         }
         const publish = bus
-          .publish(SessionEvent.Created, draft,
+          .publish<typeof SessionEvent.Created, ManagedChildError>(SessionEvent.Created, draft,
             {
               location,
+              // Project resolution may have suspended while the parent was being deleted.
+              ...(!managed && parent && { beforeProject: () => result.get(parent.id).pipe(Effect.asVoid) }),
                ...(managed && preparedParent && { beforeProject: () => Effect.gen(function* () {
                    const current = yield* store.get(managed.parentID)
                    if (!current || !sameManagedParent(preparedParent, current) ||
@@ -492,14 +494,19 @@ const layer = Layer.effect(
         yield* execution.awaitIdle(sessionID)
         yield* jobs.cancelSession(sessionID)
         yield* transport.close(sessionID)
-        const children = yield* store.list({ parentID: sessionID })
+        const children: SessionSchema.ID[] = []
         // Delete the parent before its children: an interrupted child settles through the report
         // path, and a report admitted just before the parent's deletion wakes an execution whose
         // lifecycle write then fails on the deleted row.
         yield* environments.clear(sessionID)
-        yield* bus.publish(SessionEvent.Deleted, { sessionID })
+        // Sample membership in the deletion transaction. Child writers check the parent in Created.
+        yield* bus.publish(SessionEvent.Deleted, { sessionID }, {
+          beforeProject: () => Effect.gen(function* () {
+            for (const child of yield* store.list({ parentID: sessionID })) children.push(child.id)
+          }),
+        })
         yield* bus.remove(sessionID)
-        yield* Effect.forEach(children, (child) => result.remove(child.id), { concurrency: 1, discard: true })
+        yield* Effect.forEach(children, (childID) => result.remove(childID), { concurrency: 1, discard: true })
       }),
       list: Effect.fn("Session.list")(function* (input = {}) {
         const filter =

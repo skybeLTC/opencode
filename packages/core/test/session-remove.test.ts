@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Effect, Layer, Scope } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -14,6 +14,7 @@ import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionEnvironment } from "@opencode/core/session/environment"
+import { SessionTransfer } from "@opencode/core/session/transfer"
 import { LocationServiceMap } from "@opencode/core/location-services"
 import { testEffect } from "./lib/effect"
 import { globalProjectNode } from "./lib/project"
@@ -40,10 +41,12 @@ const it = testEffect(
     LayerNode.group([
       Database.node,
       Bus.node,
+      Project.node,
       SessionProjector.node,
       SessionStore.node,
       SessionEnvironment.node,
       Session.node,
+      SessionTransfer.node,
       Instance.node,
       LocationServiceMap.node,
     ]),
@@ -57,6 +60,48 @@ const it = testEffect(
 )
 
 describe("Session.remove", () => {
+  it.live("includes a child committed during parent teardown in the deletion", () =>
+    Effect.gen(function* () {
+      const temporary = yield* tmpdirScoped()
+      const sessions = yield* Session.Service
+      const parent = yield* sessions.create({ location: { directory: AbsolutePath.make(temporary.path) } })
+      const environments = yield* SessionEnvironment.Service
+      const clear = environments.clear
+      const child = Session.ID.create()
+      closed.length = 0
+      const gate = spyOn(environments, "clear").mockImplementation((id) => id === parent.id
+        ? sessions.create({ id: child, parentID: id }).pipe(Effect.orDie, Effect.andThen(clear(id)))
+        : clear(id))
+      yield* sessions.remove(parent.id).pipe(Effect.ensuring(Effect.sync(() => gate.mockRestore())))
+      expect((yield* sessions.list()).data).toEqual([])
+      expect(closed).toEqual([parent.id, child])
+    }),
+  )
+
+  for (const method of ["create", "import"] as const) {
+    it.live(`does not ${method} a child when its parent disappears during project resolution`, () =>
+      Effect.gen(function* () {
+        const temporary = yield* tmpdirScoped()
+        const sessions = yield* Session.Service
+        const transfer = yield* SessionTransfer.Service
+        const projects = yield* Project.Service
+        const parent = yield* sessions.create({ location: { directory: AbsolutePath.make(temporary.path) } })
+        const id = Session.ID.create()
+        const info = { ...parent, id, parentID: parent.id }
+        const attempt = method === "create"
+          ? sessions.create({ id, parentID: parent.id }).pipe(Effect.result)
+          : transfer.import({ location: parent.location, data: { info, messages: [] } }).pipe(Effect.result)
+        const resolve = projects.resolve
+        const gate = spyOn(projects, "resolve").mockImplementationOnce((...args) =>
+          resolve(...args).pipe(Effect.tap(() => sessions.remove(parent.id).pipe(Effect.orDie))),
+        )
+        const result = yield* attempt.pipe(Effect.ensuring(Effect.sync(() => gate.mockRestore())))
+        expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "Session.NotFoundError", sessionID: parent.id } })
+        expect((yield* sessions.list()).data).toEqual([])
+      }),
+    )
+  }
+
   it.effect("removes a session and its children", () =>
     Effect.gen(function* () {
       const temporary = yield* tmpdirScoped()

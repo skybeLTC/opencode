@@ -78,7 +78,8 @@ const layer = Layer.effect(
           .get()
           .pipe(Effect.orDie)
         if (recorded) return yield* new ImportConflictError({ sessionID })
-        if (input.data.info.parentID) yield* sessions.get(input.data.info.parentID)
+        const parentID = input.data.info.parentID
+        if (parentID) yield* sessions.get(parentID)
         const project = yield* projects.resolve(input.location.directory)
         yield* upsertProject(db, project).pipe(Effect.orDie)
         const importedAt = yield* Clock.currentTimeMillis
@@ -113,7 +114,7 @@ const layer = Layer.effect(
             SessionEvent.Created,
             {
               sessionID,
-              parentID: input.data.info.parentID,
+              parentID,
               slug: Slug.create(),
               version: app.version,
               projectID: project.id,
@@ -127,6 +128,7 @@ const layer = Layer.effect(
             },
             {
               location: input.location,
+              ...(parentID && { beforeProject: () => sessions.get(parentID).pipe(Effect.asVoid) }),
               commit: (seq) =>
                 Effect.gen(function* () {
                   if (messages.length > 0) {
