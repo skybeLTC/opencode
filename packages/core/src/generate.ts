@@ -105,6 +105,8 @@ export const ProviderFailure = Schema.Literals([
 export class ProviderRequestError extends Schema.TaggedError<ProviderRequestError>()("Generate.ProviderRequestError", {
   providerID: Schema.String,
   reason: ProviderFailure,
+  /** In-process callers can distinguish rejected output without inspecting provider text or raw answers. */
+  invalidOutput: Schema.optionalKey(Schema.Literal(true)),
   message: Schema.String,
   status: Schema.optional(Schema.Int),
   retryAfterMs: Schema.optional(Schema.Int),
@@ -373,6 +375,7 @@ function providerError(ref: Model.Ref, error: AIError, boundResponses?: true) {
   return new ProviderRequestError({
     providerID: ref.providerID,
     reason: failureReason(reason._tag, status),
+    ...(!boundResponses && reason._tag === "InvalidProviderOutput" && { invalidOutput: true as const }),
     message,
     ...(status === undefined ? {} : { status }),
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),

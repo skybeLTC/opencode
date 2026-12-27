@@ -143,7 +143,8 @@ for (const reason of [
       const generate = yield* Generate.Service
       const llm = yield* TestLLM.Test
       yield* llm.always(TestLLM.failAfter(new AIError({ reason })))
-      yield* generate.text({ prompt: "Answer privately", model: reference }).pipe(Effect.flip)
+      const error = yield* generate.text({ prompt: "Answer privately", model: reference }).pipe(Effect.flip)
+      expect(error).not.toHaveProperty("invalidOutput")
       expect(yield* llm.requests()).toHaveLength(1)
     }),
   )
@@ -655,6 +656,22 @@ describe("image and decision generation", () => {
         .pipe(Effect.flip)
       expect(JSON.stringify(requests[0]?.body)).toContain("thinkingLevel")
       expect(error).toMatchObject({ _tag: "Generate.ProviderRequestError", reason: "invalid_request", status: 400 })
+    }),
+  )
+
+  mediaIt.effect("distinguishes an answer outside the requested choices from a transport failure", () =>
+    Effect.gen(function* () {
+      requests.length = 0
+      const generate = yield* Generate.Service
+      // The fixture responds with a predicate named photo, not the requested choice.
+      const error = yield* generate.decisions({
+        model: ref("decide-host", "decide-default"),
+        input: [{ type: "text", text: "Select a category" }],
+        questions: [{ type: "choice", name: "photo", instructions: "Pick one", choices: [{ value: "a" }, { value: "b" }] }],
+      }).pipe(Effect.flip)
+      expect(error).toMatchObject({ _tag: "Generate.ProviderRequestError", reason: "provider", invalidOutput: true })
+      expect(error).not.toHaveProperty("cause")
+      expect(requests).toHaveLength(1)
     }),
   )
 

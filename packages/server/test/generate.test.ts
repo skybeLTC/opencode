@@ -25,7 +25,9 @@ const generate = makeLocationNode({
             ),
           ),
         image: () => Effect.die("unused"),
-        decisions: () => Effect.die("unused"),
+        decisions: () => Effect.fail(new Generate.ProviderRequestError({
+          providerID: "fixture", reason: "provider", message: "Invalid answer", invalidOutput: true,
+        })),
         video: {
           start: () => Effect.die("unused"),
           status: () => Effect.die("unused"),
@@ -74,6 +76,34 @@ it.live("uses base configuration without depending on process.cwd()", () =>
     const deprecatedPath = new URL("http://opencode.local/api/experimental/generate")
     expect(yield* request(handler, deprecatedPath)).toEqual({
       model: { providerID: "base", model: "default" },
+    })
+  }),
+)
+
+it.live("keeps the invalid output marker internal when returning a provider error", () =>
+  Effect.gen(function* () {
+    const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-generate-output-")))
+    const handler = yield* ServerFetch.make(
+      {
+        database: { path: ":memory:" },
+        config: { directory: tmp.path },
+        fs: { filewatcher: false },
+        models: { fetch: false },
+      },
+      { overrides: [Generate.node.replace(generate)] },
+    )
+    const response = yield* Effect.promise(() => handler(new Request("http://opencode.local/api/experimental/generate/decisions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: { providerID: "fixture", id: "decision" },
+        input: [{ type: "text", text: "Example" }],
+        questions: [{ type: "predicate", name: "example", instructions: "Example?" }],
+      }),
+    })))
+    expect(response.status).toBe(502)
+    expect(yield* Effect.promise(() => response.json())).toEqual({
+      _tag: "ProviderRequestError", providerID: "fixture", reason: "provider", message: "Invalid answer",
     })
   }),
 )
