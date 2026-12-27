@@ -80,7 +80,8 @@ export const make = Effect.fnUntraced(function* () {
       )
       if (admission.allowed !== true || (yield* models.available()) !== inventory || !current())
         return yield* failure("The saved subagent selection is no longer admitted")
-      return
+      // An admitted pin still needs the prompt-to-Job handoff, even though no model was chosen again.
+      return existing
     }
     const controller = new AbortController()
     const event = yield* hooks

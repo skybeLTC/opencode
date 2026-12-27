@@ -176,6 +176,7 @@ export const Plugin = {
               })
               // Once a selected child's input commits, its job owns the wake. Do not let caller cancellation
               // strand an admit-only prompt between these steps. Job.start still checks the parent's cutoff.
+              const handoff = selected !== undefined && !running
               yield* sessions
                 .prompt({
                   sessionID: child.id,
@@ -184,7 +185,7 @@ export const Plugin = {
                       ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
                       : input.prompt,
                   ...(running ? {} : { resume: false }),
-                }, selected ? Effect.asVoid(start) : undefined)
+                }, handoff ? Effect.asVoid(start) : undefined)
                 .pipe(
                   Effect.provideService(SubagentPromptPeriod, yield* CurrentExecutionPeriod),
                   Effect.mapError(
@@ -192,7 +193,7 @@ export const Plugin = {
                   ),
                 )
 
-              if (!selected) yield* start
+              if (!handoff) yield* start
               return backgroundResult(child.id)
             }).pipe(
               Effect.map((output) => ({
