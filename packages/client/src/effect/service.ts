@@ -4,7 +4,7 @@ import { contenderPool, spawnServiceContender } from "../service-contender.js"
 import { defaultEnsureTiming, ensureTiming, type EnsureTiming } from "../service-timing.js"
 import { matchesVersion } from "../service-version.js"
 import { PtyHandoff } from "../pty-handoff.js"
-import { decide, fallback, headers, probeResult, same } from "../service-probe.js"
+import { decide, fallback, headers, probeResult, processExited, registration, same } from "../service-probe.js"
 
 export * from "../service.js"
 export { headers }
@@ -23,7 +23,7 @@ export type Info = typeof Info.Type
 // Never spawns; escalation to ensure() is the caller's policy.
 /** Discover a healthy, compatible local service without starting one. */
 export const discover = Effect.fn("service.discover")(function* (options: DiscoverOptions = {}) {
-  const found = (yield* registered(options.file)).service
+  const found = (yield* registered(options.file).pipe(Effect.orElseSucceed(() => undefined)))?.service
   if (found?.state !== "ready") return undefined
   if (!found.compatible) return undefined
   if (!matchesVersion(found.version, options)) return undefined
@@ -80,6 +80,11 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
       if (timeouts.count >= 3) {
         yield* announce("missing")
         yield* Effect.logWarning("Background service is unresponsive; recovery cannot preserve persistent terminals")
+        const current = yield* read(options.file)
+        if (!current || !same(current, info)) {
+          timeouts = undefined
+          return Option.none()
+        }
         yield* Effect.tryPromise(() => PtyHandoff.clear(options.file ?? fallback()))
         yield* terminate(info, options, timing)
         pool.evict(info.pid)
@@ -99,7 +104,7 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
         yield* announce("version-mismatch", service.version)
         if (service.state !== "ready")
           yield* Effect.logWarning("Background service is not ready; replacement cannot preserve persistent terminals")
-        yield* stop({ file: options.file, pty: decision.pty }).pipe(Effect.ignore)
+        yield* stopObserved({ file: options.file, pty: decision.pty }, service.info).pipe(Effect.ignore)
         pool.evict(service.info.pid)
       }
       return Option.none()
@@ -127,15 +132,18 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
 })
 
 /** Stop the registered local service. */
-export const stop = Effect.fn("service.stop")(function* (options: StopOptions = {}) {
+export const stop = (options: StopOptions = {}) => stopObserved(options)
+
+const stopObserved = Effect.fn("service.stop")(function* (options: StopOptions, expected?: Info) {
   const info = yield* read(options.file)
+  if (!info || (expected && !same(expected, info))) return
   // Terminal handoff is best-effort; it must never keep the old service running.
   yield* Effect.tryPromise(() =>
-    options.pty === "handoff" && info !== undefined
+    options.pty === "handoff"
       ? PtyHandoff.prepare(options.file ?? fallback(), info, defaultEnsureTiming.requestTimeout)
       : PtyHandoff.clear(options.file ?? fallback()),
   ).pipe(Effect.catch((cause) => Effect.logWarning("Failed to prepare persistent terminals for replacement", cause)))
-  if (info !== undefined) yield* terminate(info, options, ensureTiming(options))
+  yield* terminate(info, options, ensureTiming(options))
 })
 
 /** Schema for the local service registration file. */
@@ -147,18 +155,24 @@ export const Info = Schema.Struct({
   password: Schema.optional(Schema.String),
 })
 
-const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(Info))
-// A missing or corrupt file means no valid info; callers treat both
-// the same (the registering server self-evicts, clients rediscover).
-const read = Effect.fnUntraced(function* (file?: string) {
+// Only absence permits election. Discovery and stop may instead decline an invalid observation.
+const readRegistration = Effect.fnUntraced(function* (file?: string) {
   const fs = yield* FileSystem.FileSystem
-  const text = yield* fs.readFileString(file ?? fallback()).pipe(Effect.option)
-  if (Option.isNone(text)) return undefined
-  return yield* decode(text.value).pipe(Effect.option, Effect.map(Option.getOrUndefined))
+  const text = yield* fs.readFileString(file ?? fallback()).pipe(
+    Effect.catch((cause) => cause.reason._tag === "NotFound"
+      ? Effect.succeed(undefined)
+      : Effect.fail(new Error("Cannot read service registration", { cause }))),
+  )
+  if (text === undefined) return
+  const info = registration(text)
+  if (!info) return yield* Effect.fail(new Error("Invalid service registration"))
+  return info
 })
 
+const read = (file?: string) => readRegistration(file).pipe(Effect.orElseSucceed(() => undefined))
+
 const registered = Effect.fnUntraced(function* (file?: string, timeout?: number) {
-  const info = yield* read(file)
+  const info = yield* readRegistration(file)
   if (info === undefined) return { info: undefined, service: undefined, timedOut: false }
   return { info, ...(yield* Effect.promise(() => probeResult(info, timeout))) }
 })
@@ -171,24 +185,24 @@ const poll = (timing: EnsureTiming) =>
 const signal = (pid: number, name: NodeJS.Signals) =>
   Effect.try({ try: () => process.kill(pid, name), catch: (cause) => cause }).pipe(Effect.ignore)
 
-const stopped = Effect.fnUntraced(function* (pid: number) {
-  const running = yield* Effect.try({ try: () => process.kill(pid, 0), catch: () => false }).pipe(
-    Effect.orElseSucceed(() => false),
+const waitUntilStopped = (pid: number, timing: EnsureTiming) =>
+  Effect.try({
+    try: () => processExited(pid),
+    catch: (cause) => new Error("Cannot verify background service exit", { cause }),
+  }).pipe(
+    Effect.repeat({ until: (done) => done, schedule: poll(timing) }),
   )
-  if (!running) return true
-  return yield* Effect.fail(new Error(`Server process ${pid} is still running`))
-})
 
 const terminate = Effect.fnUntraced(function* (info: Info, options: { readonly file?: string }, timing: EnsureTiming) {
   const current = yield* read(options.file)
   if (current === undefined || !same(current, info)) return
   yield* signal(info.pid, "SIGTERM")
-  const done = yield* stopped(info.pid).pipe(Effect.retry(poll(timing)), Effect.option)
   // The registration can disappear or change hands before this process exits. Only the PID we
   // signalled can tell us whether it has stopped, so escalate based on that process.
-  if (Option.isNone(done)) {
+  if (!(yield* waitUntilStopped(info.pid, timing))) {
     yield* signal(info.pid, "SIGKILL")
-    yield* stopped(info.pid).pipe(Effect.retry(poll(timing)))
+    if (!(yield* waitUntilStopped(info.pid, timing)))
+      return yield* Effect.fail(new Error(`Server process ${info.pid} is still running`))
   }
   const latest = yield* read(options.file)
   if (latest === undefined || !same(latest, info)) return
