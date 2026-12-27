@@ -32,6 +32,7 @@ import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { llmClient } from "../../effect/app-node-platform.js"
 import { StepFailedError } from "../error.js"
+import { checkAccountReady } from "../account-readiness.js"
 import { SessionRunnerRetry } from "./retry.js"
 import { SessionStep } from "./step.js"
 import { PersistentPty } from "../../persistent-pty/index.js"
@@ -70,6 +71,8 @@ const layer = Layer.effect(
     // Each drain is one turn and starts its own trace, whatever fiber woke it.
     const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
       const sessionID = input.sessionID
+      const readyAccount = checkAccountReady(db, sessionID)
+      yield* readyAccount
       const promotable = input.promotable ?? "input"
       let at: Position = input.at ?? { _tag: "Fresh", forced: false }
       // The step allowance. `at` carries it for a handoff: a mid-turn reset to step 1 always runs
@@ -101,7 +104,7 @@ const layer = Layer.effect(
                   const item = next.item
                   if (item.type === "compaction")
                     yield* bus.publishAll([
-                      [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
+                      [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }, { beforeProject: () => readyAccount }],
                       [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: item.id }],
                     ])
                   if (item.type === "move")
@@ -109,7 +112,7 @@ const layer = Layer.effect(
                       Effect.gen(function* () {
                         yield* modelTransport.close(sessionID)
                         yield* bus.publishAll([
-                          [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
+                          [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }, { beforeProject: () => readyAccount }],
                           [SessionEvent.Moved, { sessionID, ...item.payload }],
                         ])
                       }),

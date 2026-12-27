@@ -4,6 +4,7 @@ import { Session } from "@opencode/core/session"
 import { OpenAIResponses } from "@opencode/ai/protocols/openai-responses"
 import { describe, expect } from "bun:test"
 import { DateTime, Effect } from "effect"
+import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
@@ -439,7 +440,16 @@ describe("OpenAIPlugin", () => {
       const disabled = yield* prepare("http")
 
       expect(prepared.options.webSocket).toBe(executor)
-      expect(prepared.options.http).toBeUndefined()
+      // A fallback now checks pending account requirements even without plugin HTTP hooks.
+      // It must pass the original request through, not rewrite an explicit WebSocket selection.
+      const fallback = prepared.options.http
+      if (!fallback) throw new Error("Missing HTTP account check")
+      const original = HttpClientRequest.post("https://fixture.invalid/responses")
+      const response = HttpClientResponse.fromWeb(original, new Response(null, { status: 204 }))
+      expect(yield* fallback(original, (request) => {
+        expect(request).toBe(original)
+        return Effect.succeed(response)
+      })).toBe(response)
       expect(defaulted.options.webSocket).toBeUndefined()
       expect(disabled.options.webSocket).toBeUndefined()
     }),

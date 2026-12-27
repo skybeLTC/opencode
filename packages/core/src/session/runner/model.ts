@@ -12,6 +12,7 @@ import { PluginHooks } from "../../plugin/hooks.js"
 import { SessionSchema } from "../schema.js"
 import { Database } from "../../database/database.js"
 import { SessionRouterPin } from "../router-pin.js"
+import { checkAccountReady } from "../account-readiness.js"
 
 export class ModelNotSelectedError extends Schema.TaggedError<ModelNotSelectedError>()(
   "SessionRunnerModel.ModelNotSelectedError",
@@ -118,6 +119,7 @@ const layer = Layer.effect(
     return Service.of({
       select,
       resolve: Effect.fn("SessionRunnerModel.resolve")(function* (session, available, request) {
+        yield* checkAccountReady(db, session.id)
         const selected = yield* select(session, available)
         const ref = Model.Ref.make({
           providerID: selected.info.providerID,

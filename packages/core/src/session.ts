@@ -19,6 +19,7 @@ import { PluginHooks } from "./plugin/hooks.js"
 import { Database } from "./database/database.js"
 import { SessionProjector } from "./session/projector.js"
 import { SessionRouterPin } from "./session/router-pin.js"
+import { AccountTransfer } from "./session/account-transfer.js"
 import { SessionRouterPinTable } from "./session/sql.js"
 import { SessionMessageTable } from "./session/sql.js"
 import { SessionBlob } from "./session/blob.js"
@@ -160,7 +161,7 @@ export interface Interface {
   readonly routerPin: (id: SessionSchema.ID) => ReturnType<typeof SessionRouterPin.get>
   readonly fork: (
     input: ForkInput,
-  ) => Effect.Effect<SessionSchema.Info, NotFoundError | MessageNotFoundError | ForkEmptyError>
+  ) => Effect.Effect<SessionSchema.Info, NotFoundError | MessageNotFoundError | ForkEmptyError | AccountTransfer.Conflict>
   readonly get: (sessionID: SessionSchema.ID) => Effect.Effect<SessionSchema.Info, NotFoundError>
   readonly environment: (input: {
     readonly sessionID: SessionSchema.ID
@@ -421,6 +422,8 @@ const layer = Layer.effect(
       routerPin: (id) => SessionRouterPin.get(db, id),
       fork: Effect.fn("Session.fork")(function* (input) {
         const parent = yield* result.get(input.sessionID)
+        const transferable = AccountTransfer.check(db, parent.id)
+        yield* transferable
         const boundary = yield* db
           .select({ id: SessionMessageTable.id })
           .from(SessionMessageTable)
@@ -460,7 +463,7 @@ const layer = Layer.effect(
             parentID: parent.id,
             boundary: { type: input.before ? "before" : "through", messageID: boundary.id },
             ...inherited,
-          })
+          }, { beforeProject: () => transferable })
           .pipe(Effect.provideService(SessionBlob.ForkMedia, media))
         const forked = yield* result.get(sessionID).pipe(Effect.orDie)
         yield* Effect.gen(function* () {

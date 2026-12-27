@@ -152,6 +152,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
             data: yield* transfer
               .export({ sessionID: ctx.params.sessionID, sanitize: ctx.query.sanitize })
               .pipe(
+                Effect.catchTag("Session.AccountTransferConflict", (error) => new ConflictError({ message: error.message })),
                 Effect.catchTag("Session.NotFoundError", missingSession),
                 Effect.catchTag("Session.MessageDecodeError", failedMessageDecode),
               ),
@@ -207,6 +208,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         Effect.fn(function* (ctx) {
           return {
             data: yield* session.fork({ sessionID: ctx.params.sessionID, before: ctx.payload.before }).pipe(
+              Effect.catchTag("Session.AccountTransferConflict", (error) => new ConflictError({ message: error.message })),
               Effect.catchTag("Session.NotFoundError", missingSession),
               Effect.catchTag("Session.MessageNotFoundError", missingMessage),
               Effect.catchTag(

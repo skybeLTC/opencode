@@ -20,6 +20,7 @@ import { AbsolutePath, RelativePath } from "../schema.js"
 import { Session } from "../session.js"
 import { Slug } from "../util/slug.js"
 import { SessionBlob } from "./blob.js"
+import { AccountTransfer } from "./account-transfer.js"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionProjector } from "./projector.js"
@@ -37,7 +38,7 @@ export interface Interface {
   readonly export: (input: {
     sessionID: Session.ID
     sanitize?: boolean
-  }) => Effect.Effect<Data, Session.NotFoundError | Session.MessageDecodeError>
+  }) => Effect.Effect<Data, Session.NotFoundError | Session.MessageDecodeError | AccountTransfer.Conflict>
   readonly import: (input: {
     data: Data
     location: Location.Ref
@@ -59,10 +60,13 @@ const layer = Layer.effect(
 
     return Service.of({
       export: Effect.fn("SessionTransfer.export")(function* (input) {
-        const data = {
-          info: yield* sessions.get(input.sessionID),
-          messages: (yield* sessions.messages({ sessionID: input.sessionID, order: "asc" })).filter(isSettled),
-        }
+        const snapshot = yield* db.transaction(() => Effect.gen(function* () {
+          const info = yield* sessions.get(input.sessionID)
+          yield* AccountTransfer.check(db, info.id)
+          const messages = yield* sessions.messages({ sessionID: info.id, order: "asc" })
+          return { info, messages }
+        }), { behavior: "deferred" }).pipe(Effect.catchTag("SqlError", Effect.die))
+        const data = { info: snapshot.info, messages: snapshot.messages.filter(isSettled) }
         return input.sanitize ? sanitize(data) : data
       }),
       import: Effect.fn("SessionTransfer.import")(function* (input) {

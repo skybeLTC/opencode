@@ -22,6 +22,7 @@ import {
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import { SubagentPromptPeriod } from "./execution-period.js"
+import { checkAccountReady } from "./account-readiness.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { SessionEvent } from "./event.js"
 import { SessionBlob } from "./blob.js"
@@ -611,7 +612,7 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
         .publish(SessionEvent.InboxDelivered, {
           sessionID,
           inboxID: item.id,
-        })
+        }, { beforeProject: () => checkAccountReady(db, sessionID) })
         .pipe(
           Effect.catchDefect((defect) =>
             defect instanceof LifecycleConflict

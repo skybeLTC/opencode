@@ -104,6 +104,33 @@ const automatic = () => {
 }
 
 describe("SessionModelTransport", () => {
+  test("checks authorization after hooks before opening a channel or sending on a reused socket", async () => {
+    const fixture = automatic()
+    const denied = new AIError({ reason: new InvalidRequestError({ message: "Account required" }) })
+    await run(fixture.connector, Effect.gen(function* () {
+      const transport = yield* SessionModelTransport.Service
+      let allowed = true
+      const executor = transport.bind(session, {
+        authorize: Effect.suspend(() => allowed ? Effect.void : Effect.fail(denied)),
+        handshake: (request) => Effect.sync(() => {
+          allowed = request.headers["x-test"] !== "deny"
+          return request
+        }),
+        send: (frame) => Effect.sync(() => {
+          allowed = frame !== "blocked"
+          return frame
+        }),
+      })
+      const refused = exchange("denied", { headers: { "x-test": "deny" } })
+      expect(yield* collect(executor, refused).pipe(Effect.flip)).toBe(denied)
+      expect(fixture.connections).toHaveLength(0)
+      yield* collect(executor, exchange("accepted"))
+      expect(yield* collect(executor, exchange("blocked")).pipe(Effect.flip)).toBe(denied)
+      expect(fixture.connections.map((connection) => connection.sent)).toEqual([["accepted"]])
+      expect(fixture.connections[0]?.closed).toBe(1)
+    }))
+  })
+
   test("exposes response metadata once the lazy connection opens", async () => {
     const http = new HttpContext({
       url: "https://provider.test/responses",

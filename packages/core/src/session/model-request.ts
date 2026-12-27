@@ -2,9 +2,11 @@ export * as SessionModelRequest from "./model-request.js"
 
 import {
   ai,
+  AIError,
   AssistantMessage,
   type ContentPart,
   GENERATION_KEYS,
+  InvalidRequestError,
   type GenerationOptionsFields,
   LanguageModel,
   type LLM,
@@ -34,6 +36,8 @@ import { Cause, Context, Effect, Equal, Layer, Result, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "../app.js"
+import { Database } from "../database/database.js"
+import { checkAccountReady } from "./account-readiness.js"
 import { Instructions } from "../instructions/index.js"
 import { CodexResponses } from "../integration/codex-responses.js"
 import { Permission } from "../permission.js"
@@ -286,6 +290,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const hooks = yield* PluginHooks.Service
     const transport = yield* SessionModelTransport.Service
+    const { db } = yield* Database.Service
     const app = yield* App.Service
     const prepare = Effect.fn("SessionModelRequest.prepare")(function* <
       S extends SessionRequest & { tools?: Definitions },
@@ -390,10 +395,14 @@ export const layer = Layer.effect(
       const hasHttpHooks =
         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
         (yield* hooks.has("session", "http.response", model.ref.providerID))
+      const authorize = checkAccountReady(db, session.id).pipe(
+        Effect.mapError((error) => new AIError({ reason: new InvalidRequestError({ message: error.message }) })),
+      )
       const send: HttpMiddleware = (req, handler) =>
         Effect.gen(function* () {
           // A hook can publish a new selection while shaping or inspecting a follow-up.
           const selection = input.boundFollowupSelection
+          yield* authorize
           if (!selection) return yield* handler(req)
           if (!(yield* selection)) return yield* Effect.fail(new Error("The bound Session selection is no longer current"))
           return yield* handler(req).pipe(Effect.provideService(CodexResponses.SessionSelection, selection))
@@ -429,7 +438,7 @@ export const layer = Layer.effect(
                 return yield* Effect.fail(new Error("Bound Session recovery requires the original response"))
               return HttpClientResponse.fromWeb(sent, after.response)
             })
-        : input.boundFollowupSelection ? send : undefined
+        : send
       // HTTP hooks wrap every HTTP request, including the WebSocket fallback path. The route decides
       // which transport actually carries the request, so both hook families are always offered.
       const webSocket =
@@ -437,6 +446,7 @@ export const layer = Layer.effect(
           ? transport.bind(
               session.id,
               {
+                authorize,
                 handshake: (connect) =>
                   hooks
                     .trigger("session", "experimental.ws.handshake", {
@@ -461,7 +471,7 @@ export const layer = Layer.effect(
       return {
         event: shaped,
         request,
-        options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
+        options: { http, ...(webSocket ? { webSocket } : {}) },
         retry: (event: Parameters<Prepared["retry"]>[0]) =>
           hooks.trigger("session", "retry", event).pipe(Effect.asVoid),
         // Permission.assert and the question tool throw declines as defects so tools cannot
@@ -502,5 +512,5 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [PluginHooks.node, SessionModelTransport.node, App.node],
+  deps: [PluginHooks.node, SessionModelTransport.node, App.node, Database.node],
 })

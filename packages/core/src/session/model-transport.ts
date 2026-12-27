@@ -67,6 +67,8 @@ export interface Handshake {
  * frame after the driver builds it; `receive` sees each inbound frame before the driver observes it.
  */
 export interface Interceptor {
+  /** Recheck after hooks for both connection establishment and frames on a reused socket. */
+  readonly authorize?: Effect.Effect<void, AIError>
   readonly handshake?: (connect: Handshake) => Effect.Effect<Handshake>
   readonly send?: (frame: string) => Effect.Effect<string>
   readonly receive?: (frame: string) => Effect.Effect<string>
@@ -340,6 +342,8 @@ export const makeLayer = (connector: WebSocketConnector) =>
             phase: "connect",
           })
         if (owner.channel) yield* metric("reuse")
+        // An authorization failure is not a failed connection and must not choose the HTTP fallback.
+        if (!owner.channel && interceptor?.authorize) yield* interceptor.authorize
         const channel = owner.channel
           ? owner.channel
           : yield* open(owner, exchange, key).pipe(
@@ -384,6 +388,8 @@ export const makeLayer = (connector: WebSocketConnector) =>
           queue: yield* Queue.unbounded<string, AIError>(),
           delivery: "send-attempted",
         }
+        if (interceptor?.authorize)
+          yield* interceptor.authorize.pipe(Effect.onError(() => closeChannel(owner, channel)))
         channel.active = active
         const sent = yield* channel.connection.sendText(message).pipe(
           Effect.withSpan("SessionModelTransport.send"),
