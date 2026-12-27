@@ -79,6 +79,7 @@ export interface Interface extends State.Transformable<Editor> {
   readonly get: (providerID: Provider.ID, modelID: ID) => Effect.Effect<Info | undefined>
   /** Internal provenance of this exact catalog result, not a second read of the current provider. */
   readonly catalogProvider: (model: Info) => Provider.Definition | undefined
+  readonly revision?: () => readonly number[] | undefined
   readonly all: () => Effect.Effect<readonly Info[]>
   /** Enabled models of the given types, chat when none are given. Only chat models are offered for sessions. */
   readonly available: (types?: readonly Model.Type[]) => Effect.Effect<readonly Info[]>
@@ -308,6 +309,7 @@ const layer = Layer.effect(
         read().pipe(Effect.map((value) => value.byProvider.get(providerID)?.get(modelID))),
       ),
       catalogProvider: (model) => origins.get(model),
+      revision: () => providers.revision && [state.revision(), ...providers.revision()],
       all: Effect.fn("Model.all")(() => read().pipe(Effect.map((value) => value.all))),
       available: Effect.fn("Model.available")((types?: readonly Model.Type[]) =>
         read().pipe(

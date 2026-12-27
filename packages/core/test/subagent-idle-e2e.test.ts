@@ -34,6 +34,7 @@ import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { Tool } from "@opencode/core/tool"
 import { Config } from "@opencode/core/config"
+import { Credential } from "@opencode/core/credential"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { Flag } from "@opencode/core/flag"
@@ -64,6 +65,7 @@ const pluginSupervisor = makeLocationNode({
     }),
   ),
   deps: [
+    Credential.node,
     Agent.node,
     Config.node,
     Environment.node,

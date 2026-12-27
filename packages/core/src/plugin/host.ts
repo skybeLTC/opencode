@@ -612,7 +612,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
         ),
     },
     session: {
-      hook: (name, callback, options) => hooks.register("session", name, callback, options),
+      hook: (name, callback, options) => hooks.register("session", name, callback, options, pluginID),
       list: sessions.list,
       create: (input) =>
         sessions.create({

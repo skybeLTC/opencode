@@ -8,7 +8,13 @@ import type { Plugin as PluginDefinition } from "@opencode/plugin/effect/plugin"
 import { Context, type Effect, type Exit } from "effect"
 import type { ConfigPluginAuthorization } from "../config/plugin/authorization.js"
 
+type Snapshot = (owner: string) => { readonly ready: boolean; readonly generation: number }
+export const Activation = Context.Reference<Snapshot | undefined>("@opencode/Plugin/Activation", {
+  defaultValue: () => undefined,
+})
+
 export interface Interface {
+  readonly activationSnapshot?: Snapshot
   readonly activate: (plugins: readonly Generation[], failures?: readonly Failure[]) => Effect.Effect<void>
   readonly list: () => Effect.Effect<Plugin.Info[]>
   /** An active plugin's prebuilt `./gui-experimental` bundle, or undefined when it exports none. */

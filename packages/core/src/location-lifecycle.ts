@@ -17,6 +17,11 @@ const durableSessionEventTypes: ReadonlySet<string> = new Set(
   SessionEvent.DurableDefinitions.map((definition) => definition.type),
 )
 
+/** An evicted graph may still be borrowed while shutdown is pending. */
+export const AdmissionRetired = Context.Reference<() => boolean>("@opencode/LocationLifecycle/AdmissionRetired", {
+  defaultValue: () => () => false,
+})
+
 export class Service extends Context.Service<
   Service,
   {

@@ -38,6 +38,7 @@ export type IntegrationResult = ConfigIntegration.IntegrationResult
 export interface Interface {
   /** Returns location config documents and discovery sources from lowest to highest priority. */
   readonly entries: () => Effect.Effect<Entry[]>
+  readonly isCurrent?: (entries: readonly Entry[]) => boolean
   /** Host provenance; only the exact document produced by the trusted explicit source can have declarations here. */
   readonly pluginAuthorization?: (document: Document) => ConfigPluginAuthorization.Snapshot | undefined
   /** Compatibility roots consumed by internal compatibility plugins. */
@@ -558,6 +559,7 @@ export const layer = (options?: Options) =>
         entries: Effect.fnUntraced(function* () {
           return configs
         }),
+        isCurrent: (entries) => configs === entries,
         compatibility: () =>
           Effect.all({
             claude: Effect.filter(sources.claude, fs.isDir),

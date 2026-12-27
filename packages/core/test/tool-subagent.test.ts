@@ -13,6 +13,7 @@ import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node
 import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
+import { Credential } from "@opencode/core/credential"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
@@ -125,6 +126,7 @@ const subagentPluginSupervisor = makeLocationNode({
     }),
   ),
   deps: [
+    Credential.node,
     Agent.node,
     Config.node,
     Model.node,

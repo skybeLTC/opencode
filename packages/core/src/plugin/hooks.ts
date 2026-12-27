@@ -30,7 +30,7 @@ interface Failures extends Record<keyof Domains, unknown> {
 }
 
 type Callback<Event, Error> = (event: Event) => Effect.Effect<void, Error>
-type Entry = { readonly callback: Function; readonly options?: ModelHookOptions }
+type Entry = { readonly callback: Function; readonly options?: ModelHookOptions; readonly owner?: string }
 
 const eventProviderID = (event: unknown) => {
   if (typeof event !== "object" || event === null || !("model" in event)) return undefined
@@ -50,11 +50,13 @@ export interface Interface {
     name: Name,
     callback: Callback<Domains[Domain][Name], Failures[Domain][Name]>,
     options?: ModelHookOptions,
+    owner?: string,
   ) => Effect.Effect<State.Registration, never, Scope.Scope>
   readonly trigger: <Domain extends keyof Domains, Name extends keyof Domains[Domain] & keyof Failures[Domain]>(
     domain: Domain,
     name: Name,
     event: Domains[Domain][Name],
+    owner?: string,
   ) => Effect.Effect<Domains[Domain][Name], Failures[Domain][Name]>
 }
 
@@ -67,11 +69,11 @@ const layer = Layer.effect(
     const key = (domain: keyof Domains, name: PropertyKey) => `${domain}.${String(name)}`
 
     const register: Interface["register"] = Effect.fn("PluginHooks.register")(
-      function* (domain, name, callback, options) {
+      function* (domain, name, callback, options, owner) {
         const scope = yield* Scope.Scope
         const id = key(domain, name)
         let active = true
-        const entry = { callback, options }
+        const entry = { callback, options, owner }
         callbacks.set(id, [...(callbacks.get(id) ?? []), entry])
         const dispose = Effect.sync(() => {
           if (!active) return
@@ -85,8 +87,12 @@ const layer = Layer.effect(
       },
     )
 
-    const trigger: Interface["trigger"] = Effect.fnUntraced(function* (domain, name, event) {
-      for (const entry of callbacks.get(key(domain, name)) ?? []) {
+    const trigger: Interface["trigger"] = Effect.fnUntraced(function* (domain, name, event, owner) {
+      const entries = callbacks.get(key(domain, name)) ?? []
+      const selected = owner === undefined ? entries : entries.filter((entry) => entry.owner === owner)
+      // A required selector must have exactly one handler. Never call competing choosers.
+      if (owner !== undefined && selected.length !== 1) return event
+      for (const entry of selected) {
         if (entry.options?.providerID !== undefined && entry.options.providerID !== eventProviderID(event)) continue
         const result: Effect.Effect<void, Failures[typeof domain][typeof name]> = entry.callback(event)
         yield* result

@@ -109,6 +109,8 @@ type CreateInput = CreateBaseInput &
 type ManagedChildInput = { id: SessionSchema.ID; parentID: SessionSchema.ID; title: string; agent: Agent.ID; model: Model.Ref }
 type ManagedChildAdmission<E> = {
   readonly parent: SessionSchema.Info
+  /** Final local check in the Created transaction. No network, plugin calls or lock acquisition. */
+  readonly valid?: Effect.Effect<boolean>
   readonly publish: <A>(commit: Effect.Effect<A, ManagedChildError>) => Effect.Effect<A, ManagedChildError | E>
 }
 type ManagedChildError = NotFoundError | SessionRouterPin.Conflict
@@ -376,6 +378,7 @@ const layer = Layer.effect(
                      current.projectID !== preparedParent.projectID || current.subpath !== preparedParent.subpath) return yield* conflict()
                    if (!isDeepStrictEqual(memberships, yield* checkoutMemberships(project.directory, project.canonical)))
                      return yield* conflict()
+                   if (admission?.valid && !(yield* admission.valid)) return yield* conflict()
                  }),
                  // The foreign key requires the child row, so pin insertion follows Created in the same transaction.
                  commit: () => db.insert(SessionRouterPinTable).values({

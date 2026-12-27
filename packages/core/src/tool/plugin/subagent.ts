@@ -14,6 +14,7 @@ import { CurrentExecutionPeriod, SubagentPromptPeriod } from "../../session/exec
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
+import { SubagentSelection } from "../subagent-selection.js"
 
 export const name = "subagent"
 
@@ -67,6 +68,7 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const models = yield* Model.Service
     const subagents = yield* SubagentJob.Service
+    const selectChild = yield* SubagentSelection.make()
 
     const resolveModel = (input: string) => resolveModelRef(models, input)
 
@@ -125,6 +127,7 @@ export const Plugin = {
                   message: `Session ${existing.id} is not a child of the current session`,
                 })
               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
+              const selected = yield* selectChild(parent, agent.id, input, existing, override)
               // Continuing with a different agent switches the child, mirroring create semantics
               // where an explicit model wins over the agent's configured model, which wins over the inherited one.
               if (existing !== undefined) {
@@ -143,6 +146,7 @@ export const Plugin = {
               const model = override ?? agent.model ?? parent.model
               const child =
                 existing ??
+                selected ??
                 (yield* sessions
                   .create({
                     parentID: context.sessionID,
@@ -163,6 +167,15 @@ export const Plugin = {
                 ((yield* sessions.active).has(existing.id) || (yield* jobs.get(existing.id))?.status === "running")
               yield* context.progress({ sessionID: child.id, status: "running" })
 
+              const start = subagents.start({
+                kind: "subagent",
+                parentSessionID: context.sessionID,
+                childSessionID: child.id,
+                agent: agent.name,
+                description: input.description,
+              })
+              // Once a selected child's input commits, its job owns the wake. Do not let caller cancellation
+              // strand an admit-only prompt between these steps. Job.start still checks the parent's cutoff.
               yield* sessions
                 .prompt({
                   sessionID: child.id,
@@ -171,7 +184,7 @@ export const Plugin = {
                       ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
                       : input.prompt,
                   ...(running ? {} : { resume: false }),
-                })
+                }, selected ? Effect.asVoid(start) : undefined)
                 .pipe(
                   Effect.provideService(SubagentPromptPeriod, yield* CurrentExecutionPeriod),
                   Effect.mapError(
@@ -179,14 +192,7 @@ export const Plugin = {
                   ),
                 )
 
-              const recovery = {
-                kind: "subagent" as const,
-                parentSessionID: context.sessionID,
-                childSessionID: child.id,
-                agent: agent.name,
-                description: input.description,
-              }
-              yield* subagents.start(recovery)
+              if (!selected) yield* start
               return backgroundResult(child.id)
             }).pipe(
               Effect.map((output) => ({

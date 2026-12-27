@@ -7,6 +7,7 @@ import { httpClient, httpFetch } from "@opencode/util/effect/app-node-platform"
 import { AppProcess } from "@opencode/util/process"
 import { Context, Effect, Scope } from "effect"
 import { Agent } from "../agent.js"
+import { PluginHooks } from "./hooks.js"
 import { App } from "../app.js"
 import { Artifact } from "../artifact.js"
 import { BlobStore } from "../blob-store.js"
@@ -135,6 +136,7 @@ import { WarmingPlugin } from "./warming.js"
 import { WellKnownPlugin } from "../wellknown/plugin.js"
 
 const nodes = [
+  PluginHooks.node,
   Agent.node,
   // Activation clears the ambient context, so built-ins see the configured build channel only through this.
   App.node,

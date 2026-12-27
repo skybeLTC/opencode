@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Scope } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Scheduler, Scope } from "effect"
 import { TestClock } from "effect/testing"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -60,7 +60,111 @@ const plain: LocationServiceMap.PrivateBuild = (ref, _key, resolved) => Instance
 
 const boot = (layer: Layer.Layer<Instance.Services, Instance.Error>) => Effect.scoped(Layer.build(layer))
 
+function retirementWitness(observe: (retired: () => boolean) => void): LocationServiceMap.PrivateBuild {
+  return (ref, _key, resolved) => plain(ref, _key, resolved).pipe(
+    Layer.tap(() => Effect.map(LocationLifecycle.AdmissionRetired, observe)),
+  )
+}
+
 describe("location services", () => {
+  it.live("retires the actual entry when an overlapping eviction detaches a same-key replacement", () =>
+    Effect.gen(function* () {
+      const ref = yield* locationAt()
+      const fixture = host()
+      const locations = Context.get(yield* Layer.build(fixture.layer), LocationServiceMap.Service)
+      const witnesses: Array<() => boolean> = []
+      const privates = yield* register(locations, retirementWitness((retired) => { witnesses.push(retired) }))
+      yield* Layer.build(privates.get(ref, "shared"))
+      const original = witnesses[0]
+      if (!original) throw new Error("Missing original retirement witness")
+      expect(original()).toBe(false)
+
+      const normal = new Scheduler.MixedScheduler()
+      let paused = false
+      let resume: (() => void) | undefined
+      const scheduler: Scheduler.Scheduler = {
+        executionMode: "async",
+        shouldYield: (fiber) => {
+          if (paused || !original()) return normal.shouldYield(fiber)
+          paused = true
+          return true
+        },
+        makeDispatcher: () => {
+          const dispatcher = normal.makeDispatcher()
+          return {
+            scheduleTask: (task, priority) => {
+              if (paused && !resume) { resume = task; return }
+              dispatcher.scheduleTask(task, priority)
+            },
+            flush: () => dispatcher.flush(),
+          }
+        },
+      }
+      const first = yield* locations.invalidate(ref).pipe(
+        Effect.provideService(Scheduler.Scheduler, scheduler), Effect.forkChild({ startImmediately: true }),
+      )
+      yield* Effect.gen(function* () {
+        expect(resume).toBeDefined()
+        expect(original()).toBe(true)
+        expect(yield* privates.has(ref, "shared")).toBe(true)
+
+        yield* locations.invalidate(ref)
+        expect(yield* privates.has(ref, "shared")).toBe(false)
+        const replacement = yield* Layer.build(privates.get(ref, "shared"))
+        const retired = witnesses[1]
+        if (!retired) throw new Error("Missing replacement retirement witness")
+        expect(retired()).toBe(false)
+        expect(yield* privates.has(ref, "shared")).toBe(true)
+
+        resume?.()
+        yield* Fiber.join(first)
+        expect({
+          cached: yield* privates.has(ref, "shared"),
+          retired: retired(),
+          closed: Context.get(replacement, LocationLifecycle.Service).isClosed(),
+        }).toEqual({ cached: false, retired: true, closed: false })
+      }).pipe(Effect.ensuring(Effect.sync(() => { if (!first.pollUnsafe()) resume?.() })))
+    }),
+  )
+
+  it.live("retires a graph built while the host is closing its earlier entries", () =>
+    Effect.gen(function* () {
+      const firstRef = yield* locationAt()
+      const lateRef = yield* locationAt()
+      const fixture = host()
+      const owner = yield* Scope.make()
+      const locations = Context.get(yield* Layer.buildWithScope(fixture.layer, owner), LocationServiceMap.Service)
+      const closing = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const witnesses: Array<() => boolean> = []
+      const build = retirementWitness((retired) => { witnesses.push(retired) })
+      const privates = yield* register(locations, (ref, key, resolved) => build(ref, key, resolved).pipe(
+        Layer.tap(() => key === "first"
+          ? Effect.addFinalizer(() => Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(release))))
+          : Effect.void),
+      ))
+      yield* Layer.build(privates.get(firstRef, "first"))
+      const original = witnesses[0]
+      if (!original) throw new Error("Missing original retirement witness")
+      expect(original()).toBe(false)
+      const stopping = yield* Scope.close(owner, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(closing)
+        expect(original()).toBe(true)
+        const late = yield* Layer.build(privates.get(lateRef, "late"))
+        const retired = witnesses[1]
+        if (!retired) throw new Error("Missing late retirement witness")
+        expect({
+          cached: yield* privates.has(lateRef, "late"),
+          retired: retired(),
+          closed: Context.get(late, LocationLifecycle.Service).isClosed(),
+        }).toEqual({ cached: true, retired: true, closed: false })
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+      yield* Fiber.join(stopping)
+      expect(yield* privates.has(lateRef, "late")).toBe(false)
+    }),
+  )
+
   it.live("closes a Location invalidated while borrowed when the host closes", () =>
     Effect.gen(function* () {
       // Created before the host so its cleanup runs after the host closes.

@@ -66,6 +66,8 @@ function boundGrant(credential: Info | undefined, binding: RefreshBinding) {
 }
 
 export interface Interface {
+  /** Non-secret login identity at model selection, including an explicitly owned alias. */
+  readonly selectionOwners?: () => Effect.Effect<ReadonlyMap<string, { id: ID; owner: string | null; updated: number }>>
   /** Returns every stored credential. */
   readonly all: () => Effect.Effect<Info[]>
   /** Returns stored credentials belonging to one integration. */
@@ -419,6 +421,19 @@ const layer = Layer.effect(
           }),
         ),
       ),
+      // Match currentActive's ordering without reading or retaining any credential value.
+      selectionOwners: Effect.fn("Credential.selectionOwners")(function* () {
+        const owners = new Map<string, { id: ID; owner: string | null; updated: number }>()
+        const entries = yield* db.select({
+          ...aliasInventory, owner: CredentialTable.owner_id, updated: CredentialTable.time_updated,
+        }).from(CredentialTable)
+          .orderBy(asc(CredentialTable.active), asc(CredentialTable.time_created), asc(CredentialTable.id))
+          .all().pipe(Effect.orDie)
+        for (const entry of entries) {
+          if (entry.integrationID) owners.set(entry.integrationID, { id: entry.id, owner: entry.owner, updated: entry.updated })
+        }
+        return owners
+      }),
       all: () => rows(),
       list: Effect.fn("Credential.list")((integrationID) => rows(eq(CredentialTable.integration_id, integrationID))),
       get: Effect.fn("Credential.get")(function* (id) {

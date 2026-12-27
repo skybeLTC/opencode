@@ -112,6 +112,7 @@ export function buildLocationServiceMap(
       // Tracking RcMap's own scope (not a child) ensures shutdown also cancels held-warning timers and interrupts
       // detached in-flight builds.
       const live = new Set<Scope.Closeable>()
+      let retiring = false
       const listeners = new Set<(ref: Location.Ref) => void>()
       const entryScope = (key: Key) => {
         const state = inner.rcMap.state
@@ -132,7 +133,13 @@ export function buildLocationServiceMap(
                   Effect.sync(() => live.delete(tracked)),
                 )
               }
-              return yield* Layer.buildWithMemoMap(boot(key, yield* host), memoMap, scope)
+              // The key can be reused, and overlapping evictions can detach another incarnation.
+              return yield* Layer.buildWithMemoMap(boot(key, yield* host), memoMap, scope).pipe(
+                Effect.provideService(LocationLifecycle.AdmissionRetired, () =>
+                  retiring || !tracked || entryScope(key) !== tracked ||
+                  Option.getOrUndefined(MutableHashMap.get(builds, key)) !== build,
+                ),
+              )
             }).pipe(
               Effect.onExit((exit) => {
                 const finish = Effect.suspend(() => {
@@ -166,12 +173,13 @@ export function buildLocationServiceMap(
       )
       // RcMap closes entries one at a time on shutdown, and only the ones it still holds. Close every live
       // instance concurrently first (borrowed and detached ones too); RcMap then finds them closed.
-      yield* Effect.addFinalizer(() =>
-        Effect.forEach(Array.from(live), (scope) => Effect.exit(Scope.close(scope, Exit.void)), {
+      yield* Effect.addFinalizer(() => {
+        retiring = true
+        return Effect.forEach(Array.from(live), (scope) => Effect.exit(Scope.close(scope, Exit.void)), {
           concurrency: "unbounded",
           discard: true,
-        }),
-      )
+        })
+      })
       const cached = Effect.map(RcMap.keys(inner.rcMap), (keys) => Array.from(keys))
       const at = (ref: Location.Ref): Key => ({ ref: LocationServiceMap.canonical(ref), instance: undefined })
       const get = (key: Key): Layer.Layer<LocationServices, Instance.Error> =>

@@ -10,6 +10,7 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { JsonSchema, Types } from "effect"
 import type { ModelHooks } from "./registration.js"
+import type { SubagentAdmission, SubagentSelection } from "../subagent.js"
 
 export interface SessionPrompt {
   readonly sessionID: Session.ID
@@ -205,6 +206,9 @@ export interface SessionIdle {
 }
 
 export interface SessionHooks {
+  /** After authorization, before creating a new child. Only the configured selector receives this event. */
+  readonly "experimental.subagent.select": SubagentSelection
+  readonly "experimental.subagent.admit": SubagentAdmission
   readonly fork: { readonly sessionID: Session.ID }
   readonly prompt: SessionPrompt
   readonly context: SessionContext

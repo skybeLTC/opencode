@@ -343,6 +343,7 @@ export interface Interface extends State.Transformable<Editor> {
   readonly available: () => Effect.Effect<readonly Info[]>
   /** Internal definition/access snapshot; raw model inventories never cross the HTTP API. */
   readonly snapshot: () => Effect.Effect<Snapshot>
+  readonly revision?: () => readonly number[]
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Provider") {}
@@ -595,6 +596,7 @@ const layer = Layer.effect(
         snapshot().pipe(Effect.map((value) => Array.from(value.records.values(), (record) => record.provider))),
       ),
       available: Effect.fn("Provider.available")(() => snapshot().pipe(Effect.map((value) => value.providers))),
+      revision: () => [state.revision(), integrations.revision()],
       snapshot,
     })
   }),

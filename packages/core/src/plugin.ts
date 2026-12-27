@@ -11,7 +11,7 @@ import { Cause, Context, Effect, Exit, Latch, Layer, Logger, Queue, References, 
 import { Bus } from "./bus.js"
 import { PluginHost } from "./plugin/host.js"
 import { PluginManagedOAuth } from "./plugin/managed-oauth.js"
-import { type Failure, type Generation, Service } from "./plugin/service.js"
+import { Activation, type Failure, type Generation, Service } from "./plugin/service.js"
 import { LocationLifecycle } from "./location-lifecycle.js"
 import { State } from "./state.js"
 
@@ -22,16 +22,36 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const bus = yield* Bus.Service
     const lifecycle = yield* LocationLifecycle.Service
+    const retired = yield* LocationLifecycle.AdmissionRetired
     const scope = yield* Scope.make()
     // One slot per requested definition in activation order, including ones whose setup failed, so
     // the prefix diff below stays index-aligned and a failed revision is not retried until it changes.
     const active = new Map<Plugin.ID, Slot>()
+    let discovered: readonly Failure[] = []
     const lock = Semaphore.makeUnsafe(1)
     const ready = yield* Latch.make(true)
     const pending = new Set<object>()
     let closed = false
+    let generation = 0
+    let observerFailed = false
+    const activationSnapshot = (owner: string) => {
+      const slot = active.get(Plugin.ID.make(owner))
+      const source = slot?.plugin.source
+      // Ordinary plugins can retain an older revision after a failed update. That revision
+      // must not make a new mandatory selection on behalf of the failed declaration.
+      const stale = discovered.some((failure) =>
+        (failure.source.type === "local" && source?.type === "local" && failure.source.path === source.path) ||
+        (failure.source.type === "package" && source?.type === "package" && failure.source.target === source.target),
+      )
+      return {
+        generation,
+        ready: !closed && !observerFailed && !stale && !lifecycle.isClosed() && !retired() && pending.size === 0 &&
+          !!slot?.activation && !slot.activation.failure && slot.error === undefined,
+      }
+    }
     const holdUnsafe = () => {
       if (closed) return Effect.void
+      generation++
       const token = {}
       pending.add(token)
       ready.closeUnsafe()
@@ -41,7 +61,6 @@ const layer = Layer.effect(
     }
     const hold = () => Effect.sync(holdUnsafe)
     const pendingFailures = yield* Queue.unbounded<PendingFailure>()
-    let discovered: readonly Failure[] = []
     let inventory: Plugin.Info[] = []
     const snapshot = () => [...Array.from(active.values()).map(slotInfo), ...discovered]
     // A changed `./gui-experimental` bundle alone restarts nothing; its revision is part of what changes, so the event
@@ -94,6 +113,7 @@ const layer = Layer.effect(
         inherit,
         Effect.updateContext((context: Context.Context<never>) =>
           Context.make(Scope.Scope, activation.scope).pipe(
+            Context.add(Activation, activationSnapshot),
             Context.add(Logger.CurrentLoggers, Context.get(context, Logger.CurrentLoggers)),
             Context.add(References.MinimumLogLevel, Context.get(context, References.MinimumLogLevel)),
           ),
@@ -234,6 +254,7 @@ const layer = Layer.effect(
               // cannot disable a replacement and teardown need not wait for this worker.
               inventory = snapshot()
               const refreshed = yield* State.batch(item.refresh).pipe(Effect.exit)
+              if (Exit.isFailure(refreshed)) observerFailed = true
               yield* publish(inventory)
               if (Exit.isFailure(refreshed))
                 yield* Effect.logWarning("failed to refresh state after disabling plugin", {
@@ -260,12 +281,14 @@ const layer = Layer.effect(
           ),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterrupts(cause),
-            (cause) =>
-              Effect.logError("failed to report disabled plugin", {
+            (cause) => {
+              observerFailed = true
+              return Effect.logError("failed to report disabled plugin", {
                 "plugin.id": item.plugin.id,
                 ref: item.ref,
                 ...pluginCause(item.plugin, cause),
-              }),
+              })
+            },
           ),
           Effect.ensuring(item.release),
         ),
@@ -289,6 +312,7 @@ const layer = Layer.effect(
     yield* Effect.addFinalizer(close)
 
     return Service.of({
+      activationSnapshot,
       activate,
       close,
       awaitActivation: ready.await,
