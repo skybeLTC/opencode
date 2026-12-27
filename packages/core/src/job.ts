@@ -179,7 +179,7 @@ export interface Interface {
   readonly background: (id: string) => Effect.Effect<Info | undefined>
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
   readonly cancel: (id: string, expectedGeneration?: number) => Effect.Effect<Info | undefined>
-  readonly cancelSession: (sessionID: SessionSchema.ID) => Effect.Effect<Info[]>
+  readonly cancelSession: (sessionID: SessionSchema.ID, current?: Effect.Effect<boolean>) => Effect.Effect<Info[]>
   readonly captureTreeStop: (
     ids: ReadonlySet<SessionSchema.ID>,
     periods: Effect.Effect<ReadonlyMap<SessionSchema.ID, ExecutionPeriod>>,
@@ -647,18 +647,22 @@ export const make = Effect.gen(function* () {
     return cancelled.filter((info): info is Info => info !== undefined)
   })
 
-  const cancelSession: Interface["cancelSession"] = Effect.fn("Job.cancelSession")(function* (sessionID) {
+  const cancelSession: Interface["cancelSession"] = Effect.fn("Job.cancelSession")(function* (sessionID, current) {
     const match = or(eq(JobTable.session_id, sessionID), eq(JobTable.child_session_id, sessionID))
     const initial = yield* SynchronizedRef.modifyEffect(state.jobs, (jobs) =>
       db.select({ notice: JobTable.notification_id }).from(JobTable).where(match).all().pipe(
         Effect.orDie,
-        Effect.map((rows) => [{
-          notices: rows.map((row) => row.notice),
-          live: [...jobs.values()].filter((job) => matchesSession(job, sessionID)),
-        }, jobs] as const),
+        // Check after the SQL read, while the registry still excludes new generations.
+        Effect.flatMap((rows) => Effect.gen(function* () {
+          if (current && !(yield* current)) return [undefined, jobs] as const
+          return [{
+            notices: rows.map((row) => row.notice),
+            live: [...jobs.values()].filter((job) => matchesSession(job, sessionID)),
+          }, jobs] as const
+        })),
       ),
     )
-    return yield* cancelObserved(initial, match)
+    return initial ? yield* cancelObserved(initial, match) : []
   })
 
   const captureTreeStop: Interface["captureTreeStop"] = Effect.fn("Job.captureTreeStop")(function* (ids, capturePeriods) {

@@ -7,6 +7,18 @@ import { testEffect } from "./lib/effect"
 const it = testEffect(Layer.empty)
 
 describe("SessionRunCoordinator", () => {
+  it.effect("a retiring row does not wait for work owned by its replacement", () =>
+    Effect.gen(function* () {
+      const finish = yield* Deferred.make<void>()
+      const coordinator = yield* SessionRunCoordinator.make<string, never>({ drain: () => Deferred.await(finish) })
+      yield* coordinator.wake("child")
+      yield* coordinator.awaitIdle("child", Effect.succeed(false))
+      expect(yield* coordinator.isActive("child")).toBe(true)
+      yield* Deferred.succeed(finish, undefined)
+      yield* coordinator.awaitIdle("child")
+    }),
+  )
+
   it.effect("a delayed resume finalizer cannot interrupt a successor busy period", () =>
     Effect.gen(function* () {
       const firstDone = yield* Deferred.make<void>()

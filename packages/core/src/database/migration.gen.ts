@@ -69,6 +69,7 @@ import m66 from "./migration/20261204054922_credential_owner.js"
 import m67 from "./migration/20261208014323_session_router_pin.js"
 import m68 from "./migration/20261208070250_session_credential.js"
 import m69 from "./migration/20261209024821_session_credential_required.js"
+import m70 from "./migration/20261227152653_session_removal_token.js"
 
 export const migrations = [
   m00,
@@ -141,4 +142,5 @@ export const migrations = [
   m67,
   m68,
   m69,
+  m70,
 ] satisfies DatabaseMigration.Migration[]

@@ -44,7 +44,7 @@ export interface Interface {
     },
   ) => Effect.Effect<boolean>
   /** Resolves once this process owns no active execution for the Session. Returns immediately when idle and never starts work. */
-  readonly awaitIdle: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly awaitIdle: (sessionID: SessionSchema.ID, current?: Effect.Effect<boolean>) => Effect.Effect<void>
 }
 
 /** Routes execution from a Session ID to its selected instance's runner. */

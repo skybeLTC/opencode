@@ -80,7 +80,7 @@ export interface Interface {
     interceptor?: Interceptor,
     idleTimeout?: number | false,
   ) => WebSocketChannelExecutor
-  readonly close: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly close: (sessionID: SessionSchema.ID, current?: Effect.Effect<boolean>) => Effect.Effect<void>
   readonly closeAll: Effect.Effect<void>
 }
 
@@ -540,9 +540,10 @@ export const makeLayer = (connector: WebSocketConnector) =>
         },
       })
 
-      const close = Effect.fn("SessionModelTransport.close")(function* (sessionID: SessionSchema.ID) {
+      const close = Effect.fn("SessionModelTransport.close")(function* (sessionID: SessionSchema.ID, current?: Effect.Effect<boolean>) {
         const owner = states.get(sessionID)
         if (!owner) return
+        if (current && (!(yield* current) || states.get(sessionID) !== owner)) return
         states.delete(sessionID)
         owner.closed = true
         if (owner.channel) yield* closeChannel(owner, owner.channel)

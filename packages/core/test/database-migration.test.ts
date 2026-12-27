@@ -27,6 +27,7 @@ import scheduleChecksMigration from "@opencode/core/database/migration/202610291
 import automationMigration from "@opencode/core/database/migration/20261116043204_automation"
 import automationEventPosition from "@opencode/core/database/migration/20261116181958_automation_event_position"
 import automationActiveIndex from "@opencode/core/database/migration/20261116213417_automation_active_index"
+import sessionRemovalMigration from "@opencode/core/database/migration/20261227152653_session_removal_token"
 import { Global } from "@opencode/util/global"
 
 const run = <A, E>(
@@ -196,6 +197,8 @@ describe("DatabaseMigration", () => {
           yield* db.get(sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_pending'`),
         ).toBeUndefined()
         expect(yield* db.get(sql`SELECT count(*) AS count FROM migration`)).toEqual({ count: migrations.length })
+        expect(yield* db.get(sql`SELECT name FROM pragma_table_info('session_v2') WHERE name = 'removal_token'`))
+          .toEqual({ name: "removal_token" })
       }),
     )
   })
@@ -379,9 +382,12 @@ describe("DatabaseMigration", () => {
           worktreeMigration,
         ])
 
-        expect(yield* db.get(sql`SELECT id, resume_attempts FROM session_v2`)).toEqual({
+        yield* DatabaseMigration.applyOnly(db, [sessionRemovalMigration])
+        yield* DatabaseMigration.applyOnly(db, [sessionRemovalMigration])
+        expect(yield* db.get(sql`SELECT id, resume_attempts, removal_token FROM session_v2`)).toEqual({
           id: "session",
           resume_attempts: 0,
+          removal_token: null,
         })
         expect(yield* db.get(sql`SELECT id, data FROM session_message`)).toEqual({
           id: "message",

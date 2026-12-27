@@ -197,7 +197,8 @@ export interface Interface {
     event: SerializedEvent,
     options?: { readonly publish?: boolean; readonly ownerID?: string; readonly strictOwner?: boolean },
   ) => Effect.Effect<void>
-  readonly remove: (aggregateID: string) => Effect.Effect<void>
+  /** Session teardown may retire only the log still ending at its own deletion. */
+  readonly remove: (aggregateID: string, deletion?: SessionEvent.Deleted) => Effect.Effect<void>
   readonly claim: (aggregateID: string, ownerID: string) => Effect.Effect<void>
 }
 
@@ -233,7 +234,6 @@ export function configured(options?: Options) {
         const { db } = yield* Database.Service
         const logReadPageSize = options?.logReadPageSize ?? 512
         const persist = options?.persist ?? false
-        const sessions = new Map<SessionID, Location.Ref>()
         // Keep routing separate from the public event, and retain its snapshot
         // while a slow subscriber drains events queued before a move or deletion.
         const routes = new WeakMap<Event.Payload, readonly Location.Ref[]>()
@@ -242,6 +242,8 @@ export function configured(options?: Options) {
           Object.hasOwn(SessionEvent.All.cases, event.type)
 
         const prepareRoutes = Effect.fnUntraced(function* (events: readonly Event.Payload[]) {
+          // Another writer can replace the row without notifying this Bus. Reuse ownership
+          // only within this publication, where moves and deletions have not projected yet.
           const updates = new Map<SessionID, Location.Ref | undefined>()
           const resolved = new Map<Event.Payload, readonly Location.Ref[]>()
           for (const event of events) {
@@ -257,8 +259,8 @@ export function configured(options?: Options) {
               continue
             }
             const owner = event.type === "session.forked" ? event.data.parentID : id
-            let ref = updates.has(owner) ? updates.get(owner) : sessions.get(owner)
-            if (!ref && !updates.has(owner)) {
+            let ref = updates.get(owner)
+            if (!updates.has(owner)) {
               const row = yield* db
                 .select({ directory: SessionTable.directory, workspaceID: SessionTable.workspace_id })
                 .from(SessionTable)
@@ -284,10 +286,6 @@ export function configured(options?: Options) {
           // Apply only after the projection transaction commits. A failed move
           // must not redirect events away from the Session's actual location.
           return () => {
-            for (const [id, ref] of updates) {
-              if (ref) sessions.set(id, ref)
-              else sessions.delete(id)
-            }
             for (const [event, ref] of resolved) routes.set(event, ref)
           }
         })
@@ -438,6 +436,11 @@ export function configured(options?: Options) {
                         for (const projector of list) {
                           yield* projector(committed)
                         }
+                        if (
+                          !input && row &&
+                          (event.type === SessionEvent.Created.type || (!persist && event.type === SessionEvent.Deleted.type))
+                        )
+                          yield* retireSessionHistory(event.type, aggregateID, latest)
                          if (options?.commit) yield* options.commit(seq)
                         yield* db
                           .insert(EventSequenceTable)
@@ -484,6 +487,20 @@ export function configured(options?: Options) {
             )
           })
         }
+
+        // Local recreation may win before deletion finishes notifying. Without persistence
+        // there will be no deletion record, even if an earlier host persisted the old log.
+        const retireSessionHistory = Effect.fnUntraced(function* (type: string, aggregateID: string, latest: number) {
+          if (type === SessionEvent.Created.type) {
+            const tail = yield* db.select({ type: EventTable.type }).from(EventTable)
+              .where(and(eq(EventTable.aggregate_id, aggregateID), eq(EventTable.seq, latest)))
+              .get().pipe(Effect.orDie)
+            if (tail?.type !== versionedType(SessionEvent.Deleted.type, SessionEvent.Deleted.durable.version)) return
+          }
+          yield* db.delete(EventTable)
+            .where(and(eq(EventTable.aggregate_id, aggregateID), lte(EventTable.seq, latest)))
+            .run().pipe(Effect.orDie)
+        })
 
         function publishEvent<D extends Event.Definition, E>(
           definition: D,
@@ -734,18 +751,29 @@ export function configured(options?: Options) {
           })
         }
 
-        function remove(aggregateID: string) {
+        function remove(aggregateID: string, deletion?: SessionEvent.Deleted) {
           return db
             .transaction(() =>
               Effect.gen(function* () {
+                if (deletion) {
+                  if (aggregateID !== deletion.data.sessionID) return
+                  if ((yield* latestSequence(db, aggregateID)) !== deletion.durable.seq) return
+                  // A replacement can reuse both the ID and a sequence number after an intervening cleanup.
+                  const current = yield* db.select({ id: SessionTable.id }).from(SessionTable)
+                    .where(eq(SessionTable.id, deletion.data.sessionID)).get()
+                  if (current) return
+                  if (persist) {
+                    const tail = yield* db.select({ id: EventTable.id }).from(EventTable)
+                      .where(and(eq(EventTable.aggregate_id, aggregateID), eq(EventTable.seq, deletion.durable.seq))).get()
+                    if (tail?.id !== deletion.id) return
+                  }
+                }
                 yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
                 yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
               }),
+              { behavior: "immediate" },
             )
-            .pipe(
-              Effect.tap(() => Effect.sync(() => sessions.delete(aggregateID as SessionID))),
-              Effect.orDie,
-            )
+            .pipe(Effect.orDie)
         }
 
         function claim(aggregateID: string, ownerID: string) {

@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "a20a8cab-03bc-463a-b803-afca3dc8cb6e",
-  "prevIds": ["ebfae43e-eded-48ed-9765-ac577c762cea"],
+  "id": "13c6ff32-d2dc-4155-a147-19ef732acc5a",
+  "prevIds": ["a20a8cab-03bc-463a-b803-afca3dc8cb6e"],
   "ddl": [
     {
       "name": "account_state",
@@ -2083,6 +2083,16 @@
       "default": "0",
       "generated": null,
       "name": "resume_attempts",
+      "entityType": "columns",
+      "table": "session_v2"
+    },
+    {
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "removal_token",
       "entityType": "columns",
       "table": "session_v2"
     },

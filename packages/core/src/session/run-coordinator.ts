@@ -28,7 +28,7 @@ export interface Coordinator<Key, E, Reason = never> {
   /** Why the key's execution is being stopped, once `interrupt` stopped it; undefined for teardown or when running. */
   readonly interruption: (key: Key) => Reason | undefined
   /** Resolves once no execution is active for the key. Returns immediately when already idle and never starts work. */
-  readonly awaitIdle: (key: Key) => Effect.Effect<void>
+  readonly awaitIdle: (key: Key, current?: Effect.Effect<boolean>) => Effect.Effect<void>
 }
 
 type OnInterrupt<Reason> = (stopOwned: (reason: Reason) => Effect.Effect<boolean>) => Effect.Effect<void>
@@ -176,11 +176,12 @@ export const make = <Key, E, Reason = never>(options: {
 
     // One execution's `done` already spans coalesced continuations; re-check after it
     // settles to cover a successor execution started by a late doorbell.
-    const awaitIdle = (key: Key): Effect.Effect<void> =>
-      Effect.suspend(() => {
+    const awaitIdle = (key: Key, current?: Effect.Effect<boolean>): Effect.Effect<void> =>
+      Effect.gen(function* () {
         const execution = executions.get(key)
-        if (execution === undefined) return Effect.void
-        return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(awaitIdle(key)))
+        if (execution === undefined || (current && !(yield* current))) return
+        yield* Deferred.await(execution.done).pipe(Effect.ignoreCause)
+        yield* awaitIdle(key, current)
       })
 
     const interruption = (key: Key) => executions.get(key)?.interruptionReason
