@@ -15,17 +15,22 @@ export function make(handler: (request: Request) => Promise<Response>, dispose: 
       const request = new Request(source, { signal: controller.signal })
       const lifetime = Promise.withResolvers<void>()
       const finish = () => {
+        if (!requests.delete(controller)) return
         source.signal.removeEventListener("abort", abort)
-        requests.delete(controller)
         lifetime.resolve()
       }
       requests.set(controller, lifetime.promise)
 
-      const handled = handler(request)
+      const handled = Promise.try(handler, request)
       return rejectOnAbort(handled, request.signal).then(
         (response) => trackResponse(response, request.signal, finish),
         (cause) => {
-          void handled.then(finish, finish)
+          // An aborted caller never takes ownership of a response that arrives later.
+          void handled
+            .then((response) => {
+              if (response.body && !response.body.locked) return response.body.cancel(cause)
+            })
+            .then(finish, finish)
           throw cause
         },
       )
@@ -62,13 +67,35 @@ function rejectOnAbort<A>(promise: Promise<A>, signal: AbortSignal): Promise<A> 
   })
 }
 
-function trackResponse(response: Response, signal: AbortSignal, finish: () => void): Response {
-  if (!response.body) {
-    finish()
+function trackResponse(response: Response, signal: AbortSignal, settle: () => void): Response {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  try {
+    reader = response.body?.getReader()
+  } catch (cause) {
+    settle()
+    throw cause
+  }
+  if (!reader) {
+    settle()
     return response
   }
+  return trackReader(reader, response, signal, () => {
+    try {
+      reader.releaseLock()
+    } catch {
+      // Cleanup must not replace the original stream error.
+    } finally {
+      settle()
+    }
+  })
+}
 
-  const reader = response.body.getReader()
+function trackReader(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  response: Response,
+  signal: AbortSignal,
+  finish: () => void,
+) {
   let done = false
   let abort = () => {}
   const complete = () => {
@@ -77,12 +104,13 @@ function trackResponse(response: Response, signal: AbortSignal, finish: () => vo
     signal.removeEventListener("abort", abort)
     return true
   }
-  const body = new ReadableStream<Uint8Array>({
+  const cancel = (reason: unknown) => Promise.try(() => reader.cancel(reason)).then(finish, finish)
+  const source: UnderlyingDefaultSource<Uint8Array> = {
     start(controller) {
       abort = () => {
         if (!complete()) return
         controller.error(signal.reason)
-        void reader.cancel(signal.reason).then(finish, finish)
+        void cancel(signal.reason)
       }
       if (signal.aborted) abort()
       else signal.addEventListener("abort", abort, { once: true })
@@ -112,6 +140,11 @@ function trackResponse(response: Response, signal: AbortSignal, finish: () => vo
         finish()
       }
     },
-  })
-  return new Response(body, response)
+  }
+  try {
+    return new Response(new ReadableStream<Uint8Array>(source), response)
+  } catch (cause) {
+    if (complete()) void cancel(cause)
+    throw cause
+  }
 }
