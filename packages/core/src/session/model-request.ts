@@ -395,7 +395,7 @@ export const layer = Layer.effect(
       const hasHttpHooks =
         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
         (yield* hooks.has("session", "http.response", model.ref.providerID))
-      const authorize = checkAccountReady(db, session.id).pipe(
+      const authorize = checkAccountReady(db, session.id, model.ref.providerID).pipe(
         Effect.mapError((error) => new AIError({ reason: new InvalidRequestError({ message: error.message }) })),
       )
       const send: HttpMiddleware = (req, handler) =>

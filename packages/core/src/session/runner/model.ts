@@ -119,8 +119,8 @@ const layer = Layer.effect(
     return Service.of({
       select,
       resolve: Effect.fn("SessionRunnerModel.resolve")(function* (session, available, request) {
-        yield* checkAccountReady(db, session.id)
         const selected = yield* select(session, available)
+        yield* checkAccountReady(db, session.id, selected.info.providerID)
         const ref = Model.Ref.make({
           providerID: selected.info.providerID,
           id: selected.info.id,
