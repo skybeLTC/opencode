@@ -105,7 +105,7 @@ export const ProviderFailure = Schema.Literals([
 export class ProviderRequestError extends Schema.TaggedError<ProviderRequestError>()("Generate.ProviderRequestError", {
   providerID: Schema.String,
   reason: ProviderFailure,
-  /** In-process callers can distinguish rejected output without inspecting provider text or raw answers. */
+  /** A decision was rejected by native output validation, not by its transport. */
   invalidOutput: Schema.optionalKey(Schema.Literal(true)),
   message: Schema.String,
   status: Schema.optional(Schema.Int),
@@ -183,7 +183,7 @@ export const layer = Layer.effect(
         }),
       )
       const response = yield* (resolved.boundResponses ? generate : generate.pipe(ModelRetry.retryOneShot)).pipe(
-        Effect.mapError((error) => providerError(resolved.ref, error, resolved.boundResponses)),
+        Effect.mapError((error) => providerError(resolved.ref, error, resolved.boundResponses ? "bound" : undefined)),
       )
       return response.text
     })
@@ -266,7 +266,7 @@ export const layer = Layer.effect(
         .pipe(
           Effect.provideService(DecisionClient.Service, decisionClient),
           ModelRetry.retryOneShot,
-          Effect.mapError((error) => providerError(input.model, error)),
+          Effect.mapError((error) => providerError(input.model, error, "decision")),
         )
       const usage = response.usage
       return {
@@ -365,9 +365,9 @@ function resolutionError(ref: Model.Ref, type: string, error: ModelResolver.Erro
   return new InvalidRequestError({ message: error.message, field: "model" })
 }
 
-function providerError(ref: Model.Ref, error: AIError, boundResponses?: true) {
+function providerError(ref: Model.Ref, error: AIError, mode?: "bound" | "decision") {
   const reason = error.reason
-  const message = boundResponses ? "Bound Codex Responses request failed" : reason.message
+  const message = mode === "bound" ? "Bound Codex Responses request failed" : reason.message
   if (reason._tag === "InvalidRequest" && reason.http === undefined) return new InvalidRequestError({ message })
   if (reason._tag === "UnsupportedOperation") return new InvalidRequestError({ message })
   const status = "http" in reason ? reason.http?.status : undefined
@@ -375,7 +375,7 @@ function providerError(ref: Model.Ref, error: AIError, boundResponses?: true) {
   return new ProviderRequestError({
     providerID: ref.providerID,
     reason: failureReason(reason._tag, status),
-    ...(!boundResponses && reason._tag === "InvalidProviderOutput" && { invalidOutput: true as const }),
+    ...(mode === "decision" && reason._tag === "InvalidProviderOutput" && { invalidOutput: true as const }),
     message,
     ...(status === undefined ? {} : { status }),
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),

@@ -3,6 +3,7 @@ import {
   AIError,
   AuthenticationError,
   HttpContext,
+  InvalidProviderOutputError,
   InvalidRequestError,
   LanguageModel,
   LLMClient,
@@ -137,6 +138,7 @@ for (const reason of [
   new TransportError({ message: "Disconnected", transport: "http", operation: "read" }),
   new TransportError({ message: "Timed out", transport: "http", operation: "request", code: "Timeout" }),
   new ProviderInternalError({ message: "Internal error" }),
+  new InvalidProviderOutputError({ message: "Invalid text stream" }),
 ]) {
   retryIt.effect(`does not retry a stateless ${reason._tag} failure the provider may have run`, () =>
     Effect.gen(function* () {
