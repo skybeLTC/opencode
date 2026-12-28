@@ -1,7 +1,6 @@
 export * as EmbeddedHost from "./host"
 
 import { Instance } from "@opencode/core/instance/service"
-import { Database } from "@opencode/core/database/database"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import type { Plugin } from "@opencode/plugin/effect/plugin"
 import { Session } from "@opencode/core/session"
@@ -87,21 +86,16 @@ export const create = Effect.fn("EmbeddedHost.create")(function* <R = never>(
 
   return yield* Effect.gen(function* () {
     const services = yield* runtime.contextEffect
-    const transactions = Context.get(services, Database.Service).trackTransactions?.()
     const sdkPlugins = Context.get(services, SdkPlugins.Service)
     for (const plugin of plugins ?? []) yield* sdkPlugins.register(plugin)
     // On the runtime, like the build, so recovery belongs to the runtime's scope as `runtime.runFork` did and never
     // sees the caller's services.
     const serve = embed.profile ? embed.profile.serve(services) : ServerFetch.serve(services)
     const handler = runtime.runSync(serve.pipe(Effect.provideService(Scope.Scope, runtime.scope)))
-    const transport = OwnedFetch.make(handler, async () => {
-      if (transactions) await transactions.wait()
-      await runtime.dispose()
-    })
+    const transport = OwnedFetch.make(handler, runtime.dispose)
 
     return {
-      // Do not expose a second, unguarded path to dispose the runtime or close its scope.
-      runtime: { contextEffect: runtime.contextEffect, runPromise: runtime.runPromise },
+      runtime,
       /** The in-process client's transport, which carries the host's own password like Code Mode's requests do. */
       fetch: withPassword(transport.fetch, embed.profile?.password),
       /** Requests from outside the host, checked like any listener's when a profile serves them. */
@@ -109,9 +103,7 @@ export const create = Effect.fn("EmbeddedHost.create")(function* <R = never>(
       plugins: sdkPlugins,
       sessions: Context.get(services, Session.Service),
       workspace: Context.get(services, Workspace.Service),
-      close: () => transactions?.current()
-        ? Promise.reject(new Error("Cannot close host from its SQL transaction"))
-        : transport.close(),
+      close: transport.close,
     }
   }).pipe(Effect.onError(() => runtime.disposeEffect))
 })

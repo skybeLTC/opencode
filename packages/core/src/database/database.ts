@@ -9,7 +9,6 @@ import { closeSync, existsSync, openSync } from "node:fs"
 import { chmod } from "node:fs/promises"
 import { isAbsolute, join } from "path"
 import { DatabaseMigration } from "./migration.js"
-import { transactionLease, type TransactionLease } from "./transaction-lease.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 
 const makeDatabase = EffectDrizzleSqlite.makeWithDefaults()
@@ -17,7 +16,6 @@ type DatabaseShape = Effect.Success<typeof makeDatabase>
 
 export interface Interface {
   db: DatabaseShape
-  readonly trackTransactions?: () => TransactionLease
 }
 
 export const Options = Schema.Struct({
@@ -34,7 +32,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/st
 // cross-object I/O.
 // Only a database file the user opens imports their legacy auth.json; in-memory and injected databases belong to
 // embedders and tests, which must not pick up the user's credentials.
-const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, source: "memory" | "file" | "borrowed") =>
+const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentials = false) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
@@ -51,9 +49,9 @@ const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, source: "memory
       // Durable Object SQLite always enforces foreign keys and rejects the pragma.
       if (supportsForeignKeyToggle && !durableObject) yield* db.run("PRAGMA foreign_keys = ON")
       const semaphore = yield* lock
-      yield* semaphore.withPermit(DatabaseMigration.apply(db, { legacyCredentials: source === "file" }))
+      yield* semaphore.withPermit(DatabaseMigration.apply(db, { legacyCredentials }))
 
-      return { db, trackTransactions: source === "borrowed" ? undefined : yield* transactionLease(db.$client) }
+      return { db }
     }).pipe(Effect.orDie),
   )
 
@@ -74,8 +72,8 @@ export function layer(options: Options = { path: ":memory:" }) {
     Effect.gen(function* () {
       const provide = (filename: string) =>
         (filename === ":memory:"
-          ? databaseLayer(Semaphore.make(1), "memory")
-          : databaseLayer(Effect.succeed(lockFor(filename)), "file")
+          ? databaseLayer(Semaphore.make(1))
+          : databaseLayer(Effect.succeed(lockFor(filename)), true)
         ).pipe(Layer.provide(sqliteLayer({ filename })))
       const filename = options.path ?? ":memory:"
       if (filename === ":memory:") return provide(filename)
@@ -110,7 +108,6 @@ async function restrictToOwner(filename: string) {
 // because every Durable Object builds this layer over its own storage.
 export const layerFromClient: Layer.Layer<Service, never, SqlClient.SqlClient | Global.Service> = databaseLayer(
   Semaphore.make(1),
-  "borrowed",
 )
 
 export function configured(options?: Options) {
