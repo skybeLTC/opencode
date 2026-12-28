@@ -44,43 +44,9 @@ export function fallback() {
   return join(process.env["XDG_STATE_HOME"] || join(homedir(), ".local", "state"), "opencode", "service.json")
 }
 
-/** The Promise client cannot load Effect's schema. Keep validation at the shared file boundary. */
-export function registration(text: string): Info | undefined {
-  let value: unknown
-  try {
-    value = JSON.parse(text)
-  } catch {
-    return
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return
-  if (!("pid" in value) || typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0) return
-  if (!("url" in value) || typeof value.url !== "string") return
-  const url = URL.parse(value.url)
-  if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return
-  const id = "id" in value ? value.id : undefined
-  const version = "version" in value ? value.version : undefined
-  const password = "password" in value ? value.password : undefined
-  if (id !== undefined && typeof id !== "string") return
-  if (version !== undefined && typeof version !== "string") return
-  if (password !== undefined && typeof password !== "string") return
-  return { pid: value.pid, url: value.url, id, version, password }
-}
-
-/** A permissions or argument error is not evidence that a process exited. */
-export function processExited(pid: number) {
-  try {
-    process.kill(pid, 0)
-    return false
-  } catch (cause) {
-    if (cause instanceof Error && "code" in cause && cause.code === "ESRCH") return true
-    throw new Error("Cannot verify background service exit", { cause })
-  }
-}
-
 /** Whether two registrations describe the same service instance. */
 export function same(left: Info, right: Info) {
-  return left.id === right.id && left.version === right.version && left.url === right.url &&
-    left.pid === right.pid && left.password === right.password
+  return left.id === right.id && left.version === right.version && left.url === right.url && left.pid === right.pid
 }
 
 /** Ask a registered owner for its health and classify the answer. */

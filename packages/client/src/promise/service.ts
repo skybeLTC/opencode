@@ -4,7 +4,7 @@ import { contenderPool, spawnServiceContender } from "../service-contender.js"
 import { defaultEnsureTiming, ensureTiming, type EnsureTiming } from "../service-timing.js"
 import { matchesVersion } from "../service-version.js"
 import { PtyHandoff } from "../pty-handoff.js"
-import { decide, fallback, headers, probeResult, processExited, registration, same } from "../service-probe.js"
+import { decide, fallback, headers, probeResult, same } from "../service-probe.js"
 
 export * from "../service.js"
 export { fallback, headers }
@@ -17,9 +17,7 @@ export { fallback, headers }
 
 /** Discover a healthy, compatible local service without starting one. */
 export async function discover(options: DiscoverOptions = {}) {
-  const info = await read(options.file)
-  if (!info) return
-  const found = (await probeResult(info)).service
+  const found = (await registered(options.file)).service
   if (found?.state !== "ready") return undefined
   if (!found.compatible) return undefined
   if (!matchesVersion(found.version, options)) return undefined
@@ -62,11 +60,6 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
         if (timeouts.count >= 3) {
           announce("missing")
           console.warn("Background service is unresponsive; recovery cannot preserve persistent terminals")
-          const current = await read(options.file)
-          if (!current || !same(current, registration.info)) {
-            timeouts = undefined
-            continue
-          }
           await PtyHandoff.clear(options.file ?? fallback())
           await terminate(registration.info, options, timing)
           pool.evict(registration.info.pid)
@@ -88,7 +81,7 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
           announce("version-mismatch", service.version)
           if (service.state !== "ready")
             console.warn("Background service is not ready; replacement cannot preserve persistent terminals")
-          await stopObserved({ file: options.file, pty: decision.pty }, service.info).catch(() => undefined)
+          await stop({ file: options.file, pty: decision.pty }).catch(() => undefined)
           pool.evict(service.info.pid)
         }
       } else {
@@ -108,38 +101,28 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
 
 /** Stop the registered local service. */
 export async function stop(options: StopOptions = {}) {
-  return stopObserved(options)
-}
-
-async function stopObserved(options: StopOptions, expected?: Info) {
   const info = await read(options.file)
-  if (!info || (expected && !same(expected, info))) return
   // Terminal handoff is best-effort; it must never keep the old service running.
   await (
-    options.pty === "handoff"
+    options.pty === "handoff" && info !== undefined
       ? PtyHandoff.prepare(options.file ?? fallback(), info, defaultEnsureTiming.requestTimeout)
       : PtyHandoff.clear(options.file ?? fallback())
   ).catch((cause: unknown) => console.warn("Failed to prepare persistent terminals for replacement", cause))
-  await terminate(info, options, ensureTiming(options))
+  if (info !== undefined) await terminate(info, options, ensureTiming(options))
 }
 
 async function read(file?: string) {
-  return readRegistration(file).catch(() => undefined)
-}
-
-async function readRegistration(file?: string) {
-  const text = await readFile(file ?? fallback(), "utf8").catch((cause: NodeJS.ErrnoException) => {
-    if (cause.code === "ENOENT") return
-    throw new Error("Cannot read service registration", { cause })
-  })
-  if (text === undefined) return
-  const info = registration(text)
-  if (!info) throw new Error("Invalid service registration")
-  return info
+  const text = await readFile(file ?? fallback(), "utf8").catch(() => undefined)
+  if (text === undefined) return undefined
+  try {
+    return JSON.parse(text) as Info
+  } catch {
+    return undefined
+  }
 }
 
 async function registered(file?: string, timeout?: number) {
-  const info = await readRegistration(file)
+  const info = await read(file)
   if (info === undefined) return { info: undefined, service: undefined, timedOut: false }
   return { info, ...(await probeResult(info, timeout)) }
 }
@@ -150,9 +133,18 @@ function signal(pid: number, name: NodeJS.Signals) {
   } catch {}
 }
 
+function stopped(pid: number) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch {
+    return true
+  }
+}
+
 async function waitUntilStopped(pid: number, timing: EnsureTiming) {
   for (let attempt = 0; attempt <= timing.stopPollAttempts; attempt++) {
-    if (processExited(pid)) return true
+    if (stopped(pid)) return true
     if (attempt < timing.stopPollAttempts) await delay(timing.stopPollInterval)
   }
   return false
