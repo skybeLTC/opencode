@@ -63,9 +63,8 @@ export const layer = Layer.effect(
       readonly text: string
       readonly model: SessionRunnerModel.Resolved
     }) {
-      type Block = { text: string; phase?: string; firstDelta?: number; replacement?: string }
-      const blocks = new Map<string, Block>()
-      const fragments: { block: Block; text: string }[] = []
+      const blocks = new Map<string, { text: string; phase?: string }>()
+      let deltaText = ""
       let failed = false
       let usage: SessionUsage.Recorded | undefined
       const recordUsage = Effect.suspend(() =>
@@ -90,21 +89,12 @@ export const layer = Layer.effect(
         Stream.runForEach((event) => {
           // Responses can classify a text block only when it ends. Title classification changes only on a string phase.
           if (LLMEvent.is.textStart(event) || LLMEvent.is.textDelta(event) || LLMEvent.is.textEnd(event)) {
-            const block: Block = blocks.get(event.id) ?? { text: "" }
+            const block: { text: string; phase?: string } = blocks.get(event.id) ?? { text: "" }
             const phase = event.providerMetadata?.[metadataKey]?.phase
             if (typeof phase === "string") block.phase = phase
             if (LLMEvent.is.textDelta(event)) {
-              block.firstDelta ??= fragments.length
               block.text += event.text
-              fragments.push({ block, text: event.text })
-            }
-            if (LLMEvent.is.textEnd(event) && event.text !== undefined && event.text !== block.text) {
-              // Replace this block at its first delta, without moving fragments from other blocks.
-              if (block.firstDelta === undefined) {
-                block.firstDelta = fragments.length
-                fragments.push({ block, text: "" })
-              }
-              block.replacement = block.text = event.text
+              deltaText += event.text
             }
             blocks.set(event.id, block)
           }
@@ -129,11 +119,7 @@ export const layer = Layer.effect(
         ? final.map((block) => block.text).join("")
         : parts.some((block) => block.phase !== undefined)
           ? ""
-          : fragments
-              .map(({ block, text }, index) =>
-                block.replacement === undefined ? text : index === block.firstDelta ? block.replacement : "",
-              )
-              .join("")
+          : deltaText
       return text
         .replace(/<think>[\s\S]*?<\/think>\s*/g, "")
         .split("\n")
