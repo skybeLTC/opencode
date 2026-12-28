@@ -104,21 +104,6 @@ const automatic = () => {
 }
 
 describe("SessionModelTransport", () => {
-  test("does not close the replacement channel during a delayed ownership check", async () => {
-    const fixture = automatic()
-    await run(fixture.connector, Effect.gen(function* () {
-      const transport = yield* SessionModelTransport.Service
-      yield* collect(transport.bind(session), exchange("first"))
-      yield* transport.close(session, Effect.gen(function* () {
-        yield* transport.close(session)
-        yield* collect(transport.bind(session), exchange("next")).pipe(Effect.orDie)
-        return true
-      }))
-      yield* transport.close(session, Effect.succeed(false))
-      expect(fixture.connections.map((connection) => connection.closed)).toEqual([1, 0])
-    }))
-  })
-
   test("checks authorization after hooks before opening a channel or sending on a reused socket", async () => {
     const fixture = automatic()
     const denied = new AIError({ reason: new InvalidRequestError({ message: "Account required" }) })

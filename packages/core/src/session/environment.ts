@@ -9,7 +9,7 @@ export type Variables = Readonly<Record<string, string>>
 export interface Interface {
   readonly get: (sessionID: SessionSchema.ID) => Effect.Effect<Variables | undefined>
   readonly set: (sessionID: SessionSchema.ID, variables: Variables) => Effect.Effect<void>
-  readonly clear: (sessionID: SessionSchema.ID, current?: Effect.Effect<boolean>) => Effect.Effect<void>
+  readonly clear: (sessionID: SessionSchema.ID) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionEnvironment") {}
@@ -23,11 +23,10 @@ const layer = Layer.sync(Service, () => {
       Effect.sync(() => {
         environments.set(sessionID, { ...variables })
       }),
-    clear: (sessionID, current) => Effect.gen(function* () {
-      const owner = environments.get(sessionID)
-      if (current && !(yield* current)) return
-      if (environments.get(sessionID) === owner) environments.delete(sessionID)
-    }),
+    clear: (sessionID) =>
+      Effect.sync(() => {
+        environments.delete(sessionID)
+      }),
   })
 })
 

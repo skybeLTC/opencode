@@ -8,17 +8,6 @@ import { testEffect } from "./lib/effect"
 const it = testEffect(AppNodeBuilder.build(SessionEnvironment.node))
 
 describe("SessionEnvironment", () => {
-  it.effect("leaves a replacement installed while checking deletion ownership", () =>
-    Effect.gen(function* () {
-      const environments = yield* SessionEnvironment.Service
-      const id = Session.ID.create()
-      yield* environments.set(id, { OWNER: "first" })
-      yield* environments.clear(id, environments.set(id, { OWNER: "next" }).pipe(Effect.as(true)))
-      yield* environments.clear(id, Effect.succeed(false))
-      expect(yield* environments.get(id)).toEqual({ OWNER: "next" })
-    }),
-  )
-
   it.effect("stores replacement snapshots by session", () =>
     Effect.gen(function* () {
       const environments = yield* SessionEnvironment.Service

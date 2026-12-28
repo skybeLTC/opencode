@@ -67,29 +67,6 @@ const delta = (bus: Bus.Interface) =>
   })
 
 describe("Bus Session routing", () => {
-  it.effect("uses the replacement row for unlocated events after another writer reuses the ID", () =>
-    Effect.gen(function* () {
-      yield* seed()
-      const bus = yield* Bus.Service
-      const { db } = yield* Database.Service
-      const first = yield* watch(bus, a)
-      const second = yield* watch(bus, b)
-      const before = yield* delta(bus)
-      // Simulate a committed replacement which published on a different Bus.
-      yield* db.transaction(() => Effect.gen(function* () {
-        yield* db.delete(SessionTable).where(eq(SessionTable.id, id)).run()
-        yield* db.insert(SessionTable).values({
-          id, project_id: Project.ID.global, directory: b.directory, slug: "replacement", version: "test",
-        }).run()
-      }))
-      const after = yield* delta(bus)
-      const renamed = yield* bus.publish(SessionEvent.Renamed, { sessionID: id, title: "new" })
-      const done = yield* bus.publish(Done, {})
-      expect(yield* Fiber.join(first)).toEqual([before, done])
-      expect(yield* Fiber.join(second)).toEqual([after, renamed, done])
-    }),
-  )
-
   it.effect("delivers workspace-only moves to both owners without duplicating same-location moves", () =>
     Effect.gen(function* () {
       yield* seed()
@@ -321,7 +298,7 @@ describe("Bus Session routing", () => {
     }),
   )
 
-  it.effect("follows ownership after silent replay and filters published replay", () =>
+  it.effect("updates cached ownership on silent replay and filters published replay", () =>
     Effect.gen(function* () {
       yield* seed()
       const bus = yield* Bus.Service

@@ -4,7 +4,7 @@ export * from "./session/schema.js"
 import { DateTime, Effect, Layer, Context, Option, Stream } from "effect"
 import { LLMClient } from "@opencode/ai/effect"
 import { ListAnchor, ListCursor, ListFilter } from "@opencode/schema/session"
-import { and, desc, eq, or, sql, type SQL } from "drizzle-orm"
+import { and, desc, eq, or } from "drizzle-orm"
 import { Project } from "./project.js"
 import { WorktreeTable } from "./worktree/sql.js"
 import { Model } from "@opencode/schema/model"
@@ -20,7 +20,8 @@ import { Database } from "./database/database.js"
 import { SessionProjector } from "./session/projector.js"
 import { SessionRouterPin } from "./session/router-pin.js"
 import { AccountTransfer } from "./session/account-transfer.js"
-import { SessionMessageTable, SessionRouterPinTable, SessionTable } from "./session/sql.js"
+import { SessionRouterPinTable } from "./session/sql.js"
+import { SessionMessageTable } from "./session/sql.js"
 import { SessionBlob } from "./session/blob.js"
 import { SessionSchema } from "./session/schema.js"
 import { RelativePath } from "./schema.js"
@@ -368,11 +369,9 @@ const layer = Layer.effect(
           model: input.model,
         }
         const publish = bus
-          .publish<typeof SessionEvent.Created, ManagedChildError>(SessionEvent.Created, draft,
+          .publish(SessionEvent.Created, draft,
             {
               location,
-              // Project resolution may have suspended while the parent was being deleted.
-              ...(!managed && parent && { beforeProject: () => result.get(parent.id).pipe(Effect.asVoid) }),
                ...(managed && preparedParent && { beforeProject: () => Effect.gen(function* () {
                    const current = yield* store.get(managed.parentID)
                    if (!current || !sameManagedParent(preparedParent, current) ||
@@ -414,52 +413,6 @@ const layer = Layer.effect(
          // TODO: Restore recorded sessions onto replacement synchronized workspaces in a future API slice.
          return yield* result.get(sessionID).pipe(Effect.orDie)
       })
-    // Capture row identity, not just the reusable ID. Concurrent visitors share the same
-    // token until the row is deleted, even across independent connections or a rollback.
-    const capture = (where: SQL) =>
-      db.update(SessionTable)
-        .set({
-          removal_token: sql`coalesce(${SessionTable.removal_token}, ${crypto.randomUUID()})`,
-          time_updated: sql`${SessionTable.time_updated}`,
-        })
-        .where(where)
-        .returning({ id: SessionTable.id, token: sql<string>`${SessionTable.removal_token}` })
-        .all()
-        .pipe(Effect.orDie)
-    type Member = Effect.Success<ReturnType<typeof capture>>[number]
-    const removeMember = Effect.fnUntraced(function* (member: Member): Effect.fn.Return<void> {
-      const sessionID = member.id
-      const current = db.select({ id: SessionTable.id }).from(SessionTable)
-        .where(and(eq(SessionTable.id, sessionID), eq(SessionTable.removal_token, member.token)))
-        .get().pipe(Effect.orDie, Effect.map(Boolean))
-      const owned = yield* db.transaction(() => Effect.gen(function* () {
-        if (!(yield* current)) return false
-        yield* execution.interrupt(sessionID)
-        return true
-      }), { behavior: "immediate" }).pipe(Effect.orDie)
-      if (!owned) return
-      yield* execution.awaitIdle(sessionID, current)
-      yield* jobs.cancelSession(sessionID, current)
-      if (!(yield* current)) return
-      yield* transport.close(sessionID, current)
-      yield* environments.clear(sessionID, current)
-      const children: Member[] = []
-      // Delete the parent before its children so their reports cannot wake the retiring parent.
-      const deleted = yield* bus.publish(SessionEvent.Deleted, { sessionID }, {
-        beforeProject: () => Effect.gen(function* () {
-          if (!(yield* current)) return yield* Effect.fail("superseded" as const)
-          for (const child of yield* capture(eq(SessionTable.parent_id, sessionID))) children.push(child)
-        }),
-      }).pipe(Effect.option)
-      if (Option.isNone(deleted)) return
-      yield* bus.remove(sessionID, deleted.value)
-      yield* Effect.forEach(children, removeMember, { concurrency: 1, discard: true })
-    })
-    const remove = Effect.fn("Session.remove")(function* (sessionID: SessionSchema.ID) {
-      const [root] = yield* capture(eq(SessionTable.id, sessionID))
-      if (!root) return yield* new NotFoundError({ sessionID })
-      yield* removeMember(root)
-    })
     const result = Service.of({
       create: (input) => create<never>(input).pipe(Effect.catchTag("Session.RouterPinConflict", Effect.die)),
       createManagedChild: (input, admission) => {
@@ -533,7 +486,21 @@ const layer = Layer.effect(
         return yield* environments.get(input.sessionID)
       }),
       view: (input) => sessions.forSession(input.sessionID).view(input),
-      remove,
+      remove: Effect.fn("Session.remove")(function* (sessionID) {
+        yield* result.get(sessionID)
+        yield* execution.interrupt(sessionID)
+        yield* execution.awaitIdle(sessionID)
+        yield* jobs.cancelSession(sessionID)
+        yield* transport.close(sessionID)
+        const children = yield* store.list({ parentID: sessionID })
+        // Delete the parent before its children: an interrupted child settles through the report
+        // path, and a report admitted just before the parent's deletion wakes an execution whose
+        // lifecycle write then fails on the deleted row.
+        yield* environments.clear(sessionID)
+        yield* bus.publish(SessionEvent.Deleted, { sessionID })
+        yield* bus.remove(sessionID)
+        yield* Effect.forEach(children, (child) => result.remove(child.id), { concurrency: 1, discard: true })
+      }),
       list: Effect.fn("Session.list")(function* (input = {}) {
         const filter =
           input.cursor === undefined

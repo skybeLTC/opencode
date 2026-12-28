@@ -120,8 +120,7 @@ describe("SessionExecution lifecycle", () => {
         { maxAttempts: 2 },
       )
       yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
-      const execution = Context.get(context, SessionExecution.Service)
-      yield* Effect.forEach([exhausted, orphan], (id) => execution.awaitIdle(id))
+      yield* Effect.forEach([exhausted, orphan], Context.get(context, SessionExecution.Service).awaitIdle)
       expect(drained).toEqual([])
       expect(yield* claims(database)).toEqual({ [parent]: false, [exhausted]: false, [orphan]: false })
       expect(yield* attempts(database, exhausted)).toBe(0)
@@ -536,7 +535,7 @@ describe("SessionExecution lifecycle", () => {
       // The sweep forks resumed drains, so completion is observed through the executions.
       yield* restart.resumeSuspendedSessions
       yield* Deferred.await(bothDraining)
-      yield* Effect.forEach([first, second], (id) => execution.awaitIdle(id), { discard: true })
+      yield* Effect.forEach([first, second], execution.awaitIdle, { discard: true })
       expect(drained.toSorted()).toEqual([first, second])
       expect(continued.map((event) => event.data).toSorted((a, b) => a.sessionID.localeCompare(b.sessionID))).toEqual(
         [first, second].map((sessionID) => ({
@@ -680,7 +679,7 @@ describe("SessionRestart background recovery", () => {
       const restart = Context.get(context, SessionRestart.Service)
       const execution = Context.get(context, SessionExecution.Service)
       yield* restart.resumeSuspendedSessions
-      yield* Effect.forEach([parent, child], (id) => execution.awaitIdle(id), { discard: true })
+      yield* Effect.forEach([parent, child], execution.awaitIdle, { discard: true })
 
       expect(drained).toEqual([])
       expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(1)
@@ -695,7 +694,7 @@ describe("SessionRestart background recovery", () => {
       yield* seedInbox(database, child, ["steer"])
       yield* execution.wake(parent)
       yield* execution.wake(child)
-      yield* Effect.forEach([parent, child], (id) => execution.awaitIdle(id), { discard: true })
+      yield* Effect.forEach([parent, child], execution.awaitIdle, { discard: true })
       expect(drained.toSorted()).toEqual([parent, child].toSorted())
       expect((yield* store.context(parent)).filter((message) => message.type === "synthetic")).toMatchObject([
         {
@@ -1483,7 +1482,7 @@ describe("SessionRestart background recovery", () => {
             }
             yield* Deferred.succeed(release, undefined)
             yield* Deferred.await(parentWoken)
-            yield* Effect.forEach([parent, child], (id) => execution.awaitIdle(id), { discard: true })
+            yield* Effect.forEach([parent, child], execution.awaitIdle, { discard: true })
             expect(drained).toEqual(resumeAttempts < 2 ? [child, parent] : [parent])
             expect((yield* store.context(parent)).filter((message) => message.type === "synthetic")).toMatchObject([
               { metadata: { source: "subagent", childID: child, state: resumeAttempts < 2 ? "completed" : "error" } },
@@ -2072,7 +2071,7 @@ describe("SessionRestart background recovery", () => {
       expect(trace.indexOf(`continue:${parent}`)).toBeLessThan(trace.indexOf("child"))
 
       yield* Deferred.succeed(gate, undefined)
-      yield* Effect.forEach([child, parent], (id) => execution.awaitIdle(id), { discard: true })
+      yield* Effect.forEach([child, parent], execution.awaitIdle, { discard: true })
       expect(parentDrains).toBeGreaterThanOrEqual(1)
       // The report still arrives normally after the parent's own restart accounting.
       expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
