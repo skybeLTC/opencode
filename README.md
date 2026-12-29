@@ -334,10 +334,13 @@ upstream/local strict vX.Y.Z tags
     ↓ observation / release-base candidates
 
 origin adopted-release base tags
-    ↓ base refs for retained sky/vX.Y.Z branches
+    ↓ base refs for matching sky/vX.Y.Z branches
 ```
 
-`origin` **不作為 upstream stable-release tag mirror**。只有 retained `origin/sky/vX.Y.Z` branch 實際使用的 matching `vX.Y.Z` base tag，才需要保留在 `origin`。
+`origin` **不作為 upstream stable-release tag mirror**。只有 matching branch 實際採用的 `vX.Y.Z` base tag 才是 archive candidate。matching branch 限於：
+
+- 已存在且預計保留的 `origin/sky/vX.Y.Z`。
+- 本次發布計畫中已完成審查、以完整 `refs/heads/sky/vX.Y.Z` 與精確 commit SHA 識別的 local candidate。僅有 local branch 或尚未審查都不算。
 
 這不改變：
 
@@ -347,17 +350,26 @@ origin adopted-release base tags
 
 `sky-tools/check-release.sh` 與 `sky-tools/setup-local-repo.sh` 都不負責把 tags publish 到 `origin`。tag publication / deletion 是明確、獨立的 repository mutation，不應偷偷附帶在 observation / bootstrap workflow 中。
 
-origin base-tag retention candidate 必須同時符合：
+#### 每次發布 release branch 前
 
-```text
-matching branch = origin/sky/vX.Y.Z exists and is retained
-tag name        = matching vX.Y.Z
-GitHub Release exists
-release.draft      = false
-release.prerelease = false
-```
+首次發布及後續更新都要做兩段式 pre-push 審查。第一階段只讀取並審查實際狀態：
 
-strict SemVer-shaped Git tag **不是**充分條件。對每個待 publish base tag，先確認 matching retained release branch，再確認 upstream 的 `releases/tags/<tag>` 存在 published stable release，最後驗證 local tag commit identity 與 upstream 完全相同。
+1. 固定目標 repository、branch ref 與 candidate commit SHA。版本必須是 strict `vX.Y.Z`。查詢 upstream GitHub `releases/tags/<tag>`，確認有 published stable release，`release.tag_name` 與 branch 版本相同、`release.draft=false` 且 `release.prerelease=false`。僅有 Git tag 不算。
+2. 以 authoritative upstream `refs/tags/vX.Y.Z` 為準，比對 local 同名 ref 的 object ID 與最終解析出的 commit ID，兩者都必須相同。lightweight tag 直接指向 commit；annotated tag 必須保留原始 tag object，即使 peeled commit 相同也不接受不同的 object，不能重建成 lightweight tag。
+3. 確認 tag commit 是上述 candidate commit 的 ancestor。直接查詢 `origin` 的 branch ref 與 matching tag ref，記錄實際 SHA 或確認不存在；不可只看 local tracking refs，也不可將查詢失敗當作不存在。
+
+查詢失敗，或 stable release、refs、identity、祖先關係任一項不符或無法確認時，停止相依發布並回報。依 `origin` 的 matching tag 狀態決定發布範圍：
+
+- **已存在**：ref object ID 與最終 commit ID 都符合 upstream 才能繼續。保留該 tag，前後都要驗證，不重推。
+- **確認缺少**：即使 branch 已存在，也要將精確的 branch ref 與 tag ref 納入同一份審查。兩者必須在同一次 atomic push 發布；遠端不支援時停止並回報，不可分開推送或只發布 branch。
+
+第二階段須先取得使用者對具體 refs 與 SHA 的核准，才可依審查結果發布。若目標、候選或遠端狀態改變，停止並重新審查。只明確指定已核准的 refs，禁止隱含傳播未核准的 tags、使用 `git push --tags` 或 `git push --force --tags`，也不得覆寫或 force-update 既有 release tag。
+
+#### 每次發布 release branch 後
+
+重新查詢 `origin`，確認 branch ref 完全等於核准的 candidate commit SHA，matching tag 的 ref object ID 與最終 commit ID 都符合 upstream base，且該 commit 是遠端 branch commit 的 ancestor。任何結果不符或無法確認時，保留已知遠端結果，停止相依操作並回報；不得宣稱成功，也不要自行 force-push、刪除 refs 或 rollback。
+
+#### Archive 範圍與清理
 
 不要因為 upstream fetch refspec 是 `v*`，或某個 published stable release 存在，就把未採用的 intermediate release tags publish 到 `origin`。例如 Sky 從 `v1.18.20` 直接採用 `v1.18.32` 時，`v1.18.21` 到 `v1.18.31` 不因為存在 published stable releases 就需要成為 origin archive tags。
 
@@ -369,15 +381,15 @@ vscode-v0.0.x
 
 這類 non-strict tags publish 到 `origin`。
 
-既有 `origin` strict release tag 若沒有 matching retained `sky/vX.Y.Z` branch，屬於 cleanup candidate。刪除前仍須獨立 audit；tag deletion 不代表刪除 upstream/local observation tag，也不改變 upstream release history。
+既有 `origin` strict release tag 若沒有上述任一種 matching branch，才是 cleanup candidate。發布不授權 archive cleanup、tag deletion 或歷史修復。刪除前仍須獨立 audit 與核准；tag deletion 不代表刪除 upstream/local observation tag，也不改變 upstream release history。
 
 publish 缺少的 adopted-release base tag 或清理既有 tag 前，至少確認：
 
-1. retained `origin/sky/vX.Y.Z` branch set。
+1. retained `origin/sky/vX.Y.Z` branch set 與本次已審查的 local candidates。
 2. matching base tag 的 upstream published stable-release status。
-3. 每個 retained base tag 的 local commit identity 與 upstream 完全相同。
-4. 待新增 tag 在 `origin` 尚不存在；待刪除 tag 沒有 matching retained `sky/vX.Y.Z` branch。
-5. 不覆寫、改寫或 force-update 既有 retained origin base tag。
+3. 每個保留或待新增的 base tag，其 local ref object ID 與最終 commit ID 均與 upstream 完全相同。
+4. 待新增 tag 在 `origin` 尚不存在；待刪除 tag 沒有 matching branch。
+5. 不覆寫、改寫或 force-update 既有 origin release tag。
 6. exact remote tag create/delete set 已在 mutation 前 review。
 
 需要比較 set 時，`comm` 的輸入必須使用相同的 lexical sort，例如：
@@ -388,7 +400,7 @@ LC_ALL=C sort -u
 
 不要先用 `sort -V` 再直接交給 `comm`；version sort 與 `comm` 要求的 lexical ordering 不相同。需要顯示人類易讀的版本順序時，可以在 `comm` 完成後再 `sort -V`。
 
-remote tag mutation 時只明確指定已驗證的 create/delete refs。多個 refs 一起更新時優先使用 atomic push；不要使用 `git push --tags`、`git push --force --tags`，也不要 force-update retained base tags。
+remote tag mutation 時只明確指定已驗證並核准的 create/delete refs。新增缺少的 base tag 必須遵守上述 branch 與 tag 同次 atomic 發布規則；獨立核准的多筆刪除仍優先使用 atomic push。
 
 mutation 後重新比對 retained branch/base-tag set 與 tag identities。只有 remote refs 與預期完全一致，才算 synchronization 完成。
 
@@ -822,7 +834,7 @@ local release base tags 由 `upstream` fetch。
 
 Sky fork 保存 strict official `vX.Y.Z` tags 作為 archival/base reference，但 `origin` 只是 archive，不是 release tag authority。
 
-新的 official stable tag 被 fetch 到 local 後，不會自動 publish 到 `origin`。需要同步 archive 時，依 Section 4.2 先驗證 exact tag set / identity，再只 push 明確缺少的 strict stable tags；不要使用 `git push --tags`，也不要 force-update 既有 tag。
+fetch 不會自動把 tag publish 到 `origin`。每次準備首次發布或更新 `sky/vX.Y.Z` 前，都必須依第 4.2 節審查 branch 與 matching base tag，遵守缺漏處理與停止條件，並在發布後重新驗證兩個 refs。
 
 ### Rule 6 — 不把 local maintenance push 到 upstream
 
