@@ -149,7 +149,7 @@ const load = Effect.fn("PluginModule.load")(function* (
     id: Host.packageID(installed ?? { directory: operation.target }),
     effect: () => Effect.void,
   }
-  const { authorization, authorizedOAuth, ...declaration } = operation
+  const { authorization, authorizedOAuth, quotaAuthorization, ...declaration } = operation
   const oauth = entrypoint && server && integrity !== undefined && authorizedOAuth && authorization
     ? {
         methods: authorizedOAuth,
@@ -171,7 +171,8 @@ const load = Effect.fn("PluginModule.load")(function* (
         })),
       }
     : undefined
-  const revision = JSON.stringify([declaration, server ? server.version : installed?.revision, authorizedOAuth, oauth?.source.revision])
+  const quota = local && server && !standalone && integrity === undefined ? quotaAuthorization : undefined
+  const revision = JSON.stringify([declaration, server ? server.version : installed?.revision, authorizedOAuth, oauth?.source.revision ?? quota?.revision])
   // A local plugin's `./gui-experimental` bundle is outside the server entry's import graph: watch it, and let its
   // content change the GUI's revision, so an edit reloads the GUI like a server or TUI edit reloads theirs. A package's
   // bundle changes only with its installed version. The GUI's revision is a hash: windows receive it, and the operation
@@ -199,7 +200,8 @@ const load = Effect.fn("PluginModule.load")(function* (
       ? { file: entrypoints.gui, revision: Hash.sha256(JSON.stringify([revision, bundle])), options: guiOptions }
       : undefined,
     revision,
-    ...(integrity === undefined ? {} : { failClosed: true }),
+    ...(integrity === undefined && !quota ? {} : { failClosed: true }),
+    ...(quota ? { quota } : {}),
     ...(oauth ? { oauth } : {}),
     source: source(operation.target, installed?.version),
     effect: (host) => plugin.effect({ ...host, options: operation.options }),

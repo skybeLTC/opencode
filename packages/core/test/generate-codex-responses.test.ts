@@ -222,6 +222,77 @@ function readOuterResponse(response: HttpClientResponse.HttpClientResponse) {
 
 type OuterResponseRead = Effect.Success<ReturnType<typeof readOuterResponse>>
 
+const reader = { generation: () => 1, recheck: Effect.succeed(true) }
+const quota = () => Response.json({
+  account, access,
+  rate_limit: {
+    primary_window: { limit_window_seconds: 18000, used_percent: 100, reset_after_seconds: 60, access },
+    secondary_window: { limit_window_seconds: 604800, used_percent: null },
+  },
+})
+
+it.effect("reads only projected quota, rechecks cache hits and binds native refresh to the same login", () =>
+  scenario((state, sends) => Effect.gen(function* () {
+    const read = yield* state.integrations.subscriptionQuota(reader)
+    const [first, second] = yield* Effect.all([read(300_000), read(300_000)], { concurrency: 2 })
+    expect(sends).toHaveLength(1)
+    expect(sends[0].method).toBe("GET")
+    expect(sends[0].url).toBe("https://chatgpt.com/backend-api/wham/usage")
+    expect(sends[0].redirect).toBe("error")
+    expect(sends[0].headers.get("chatgpt-account-id")).toBe(account)
+    expect(sends[0].headers.get("authorization")).toBe(`Bearer ${access}`)
+    expectNoSecret(first)
+    expect(first).toEqual(second)
+    expect(first[0].providerID).toBe(integrationID)
+    expect(first[0].usage?.rate_limit.primary_window).toEqual({
+      limit_window_seconds: 18000, used_percent: 100, reset_at: first[0].checkedAtMs / 1000 + 60,
+    })
+    expect(first[0].usage?.rate_limit.secondary_window).toBeUndefined()
+    yield* state.changeStoredValue({ ...state.grant, expires: (yield* Clock.currentTimeMillis) + 10_000 })
+    expect((yield* read(0))[0].usage).toBeDefined()
+    expect(state.refreshes()).toBe(1)
+    expect(sends[1].headers.get("authorization")).toBe("Bearer unexpected-refresh")
+    yield* state.registration.dispose
+    expect((yield* read(300_000))[0].usage).toBeUndefined()
+    expect(sends).toHaveLength(2)
+  }), { respond: quota }),
+)
+
+it.effect("a generation change between selection and dispatch denies the GET and cache reuse", () =>
+  scenario((state, sends) => Effect.gen(function* () {
+    let generation = 1
+    let checks = 0
+    const read = yield* state.integrations.subscriptionQuota({
+      generation: () => generation,
+      recheck: Effect.sync(() => {
+        // Reader entry, alias selection, then the last-mile admission.
+        if (++checks === 3) generation++
+        return true
+      }),
+    })
+    expect(yield* read(0)).toEqual([])
+    expect(sends).toHaveLength(0)
+    expect((yield* read(300_000))[0].usage).toBeDefined()
+    generation++
+    expect((yield* read(300_000))[0].usage).toBeDefined()
+    expect(sends).toHaveLength(2)
+  }), { respond: quota }),
+)
+
+it.effect("a retired reader cannot reuse a successful result or issue another request", () =>
+  scenario((state, sends) => Effect.gen(function* () {
+    let current = true
+    const read = yield* state.integrations.subscriptionQuota({
+      generation: () => current ? 1 : undefined, recheck: Effect.sync(() => current),
+    })
+    expect((yield* read(0))[0].usage).toBeDefined()
+    current = false
+    expect(yield* read(300_000)).toEqual([])
+    expect(yield* read(0)).toEqual([])
+    expect(sends).toHaveLength(1)
+  }), { respond: quota }),
+)
+
 describe("stateless Codex Responses for a persisted alias", () => {
   it.effect("sends exactly once with the selected account and never exposes auth to request middleware", () =>
     scenario((state, sends) =>
@@ -512,6 +583,26 @@ describe("stateless Codex Responses for a persisted alias", () => {
   } satisfies Record<string, (state: Fixture) => Effect.Effect<unknown>>
 
   for (const [name, change] of Object.entries(races)) {
+    it.effect(`discards a late quota response after ${name}`, () => {
+      const started = Promise.withResolvers<void>()
+      const reply = Promise.withResolvers<Response>()
+      return scenario((state, sends) => Effect.gen(function* () {
+        const read = yield* state.integrations.subscriptionQuota(reader)
+        const pending = yield* read(0).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.promise(() => started.promise)
+        yield* change(state)
+        reply.resolve(quota())
+        const result = yield* Fiber.join(pending)
+        expect(sends).toHaveLength(1)
+        expect(result[0].usage).toBeUndefined()
+        expect(result[0].error).toBe("unavailable")
+        expectNoSecret(result)
+      }), { respond: () => {
+        started.resolve()
+        return reply.promise
+      } })
+    })
+
     it.effect(`sends nothing when the selection changes before send: ${name}`, () =>
       scenario((state, sends) =>
         Effect.gen(function* () {

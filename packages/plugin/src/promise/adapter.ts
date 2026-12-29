@@ -250,6 +250,7 @@ export function fromPromise(plugin: Plugin) {
           }))
 
         const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromiseWith(runtime)(effect)
+        const subscriptionQuota = host.experimental.subscriptionQuota
 
         const promiseExecutor =
           (execute: Tool.Info["execute"]): Info["execute"] =>
@@ -382,6 +383,9 @@ export function fromPromise(plugin: Plugin) {
               ),
           },
           experimental: {
+            ...(subscriptionQuota && {
+              subscriptionQuota: (maxAgeMs: number) => run(subscriptionQuota(maxAgeMs)),
+            }),
             registerManagedOAuth: (input) => run(host.experimental.registerManagedOAuth(input)),
             terminal: {
               read: adaptApiMethod(ExperimentalEndpoints["persistentPty.read"], host.experimental.terminal.read),

@@ -23,6 +23,8 @@ export type Operation =
       readonly integrity?: string
       readonly authorizedOAuth?: readonly ConfigPlugin.OAuthMethod[]
       readonly authorization?: ConfigPluginAuthorization.Snapshot
+      /** A broken reader package must not revoke an independent OAuth delegation. */
+      readonly quotaAuthorization?: ConfigPluginAuthorization.Snapshot
       readonly mtime?: number
     }
   | {
@@ -158,6 +160,8 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
             ? path.resolve(directory, operation.target)
             : operation.target
         const authorization = authorizationFor?.(entry)
+        if (authorization?.current() && path.isAbsolute(target) && ConfigPluginAuthorization.quota(authorization.entries, configured))
+          return { ...operation, target, quotaAuthorization: authorization }
         const authorizedOAuth = authorization?.current()
           ? ConfigPluginAuthorization.methods(authorization.entries, configured)
           : undefined

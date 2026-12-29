@@ -32,6 +32,7 @@ export type Generation = PluginDefinition & {
   readonly revision: string
   /** A verified server entry must not be restored after a failed replacement. */
   readonly failClosed?: true
+  readonly quota?: ConfigPluginAuthorization.Snapshot
   readonly oauth?: {
     readonly methods: readonly ConfigPlugin.OAuthMethod[]
     readonly source: ConfigPluginAuthorization.Snapshot

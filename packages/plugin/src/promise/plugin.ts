@@ -3,7 +3,7 @@ import type { CredentialApi, ExperimentalGenerateApi, PluginApi } from "@opencod
 import type { Location } from "@opencode/schema/location"
 import type { PluginOptions } from "../options.js"
 import type { App } from "../app.js"
-import type { ManagedOAuth } from "../managed-oauth.js"
+import type { ManagedOAuth, SubscriptionQuota } from "../managed-oauth.js"
 import type { AgentDomain } from "./agent.js"
 import type { ExperimentalArtifactDomain } from "./artifact.js"
 import type { AISDKDomain } from "./aisdk.js"
@@ -35,6 +35,8 @@ export interface Context {
   readonly credential: Pick<CredentialApi, "activate">
   readonly event: EventDomain
   readonly experimental: {
+    /** Only for an explicitly authorized local reader; zero requests a fresh observation. */
+    readonly subscriptionQuota?: (maxAgeMs: number) => Promise<readonly SubscriptionQuota[]>
     /** During setup only; requires explicit host authorization for this native method. */
     readonly registerManagedOAuth: (input: ManagedOAuth) => Promise<void>
     readonly terminal: Pick<OpenCodeClient["experimental"]["persistentPty"], "read">

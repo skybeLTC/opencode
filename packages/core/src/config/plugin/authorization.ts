@@ -29,13 +29,21 @@ export function literal(text: string): readonly ConfigPlugin.Entry[] {
   return (entries.children ?? []).flatMap((node) => {
     if (node.type !== "object") return []
     const entry = Option.getOrUndefined(decode(getNodeValue(node)))
-    return entry?.authorizeOAuth?.length && entry.integrity !== undefined ? [entry] : []
+    if (!entry) return []
+    if (entry.authorizeOAuth?.length && entry.integrity !== undefined) return [entry]
+    return entry.options?.readSubscriptionQuota === true && !entry.authorizeOAuth && entry.integrity === undefined ? [entry] : []
   })
 }
 
 export function methods(literal: readonly ConfigPlugin.Entry[], entry: ConfigPlugin.Plugin) {
   if (typeof entry === "string" || !entry.authorizeOAuth?.length) return
   if (literal.filter((candidate) => isDeepStrictEqual(candidate, entry)).length === 1) return entry.authorizeOAuth
+}
+
+export function quota(literal: readonly ConfigPlugin.Entry[], entry: ConfigPlugin.Plugin) {
+  return typeof entry !== "string" && entry.options?.readSubscriptionQuota === true &&
+    !entry.authorizeOAuth && entry.integrity === undefined &&
+    literal.filter((candidate) => isDeepStrictEqual(candidate, entry)).length === 1
 }
 
 export interface Snapshot {

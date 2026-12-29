@@ -90,6 +90,17 @@ const layer = Layer.effect(
         scope: yield* Scope.fork(scope),
         ...(oauth ? { authority: oauth.controller } : {}),
       }
+      const source = plugin.quota
+      const quota = source && plugin.source?.type === "local" && !oauth ? {
+        target: plugin.source.path,
+        recheck: source.recheck,
+        generation: () => {
+          const state = activationSnapshot(plugin.id)
+          // A replacement may own the same ID, but not the original reader's activation.
+          if (state.ready && source.current() && active.get(Plugin.ID.make(plugin.id))?.activation === activation)
+            return state.generation
+        },
+      } : undefined
       const inherit = yield* State.inherit()
       const grouped = State.group((failure, refresh) => {
         activation.authority?.retire()
@@ -106,7 +117,7 @@ const layer = Layer.effect(
           release: holdUnsafe(),
         })
       })
-      const host = yield* PluginHost.make({ list }, plugin.id, oauth).pipe(Effect.provideContext(hostContext))
+      const host = yield* PluginHost.make({ list }, plugin.id, oauth, quota).pipe(Effect.provideContext(hostContext))
       const exit = yield* Effect.suspend(() => plugin.effect(host)).pipe(
         Effect.andThen(oauth?.controller.commit ?? Effect.void),
         grouped,

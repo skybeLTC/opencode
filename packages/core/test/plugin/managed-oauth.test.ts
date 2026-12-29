@@ -2,7 +2,8 @@ import { expect, spyOn } from "bun:test"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { eq } from "drizzle-orm"
-import { Clock, Deferred, Effect, Fiber, Layer, Schedule } from "effect"
+import { Clock, Context, Deferred, Effect, Fiber, Layer, Schedule } from "effect"
+import type { SubscriptionQuota } from "@opencode/plugin/managed-oauth"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -20,7 +21,7 @@ import { ModelsDev } from "@opencode/core/models-dev"
 import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
-import { FetchAdmission } from "@opencode/util/effect/app-node-platform"
+import { FetchAdmission, LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { EffectFlock } from "@opencode/util/effect-flock"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -44,13 +45,14 @@ const sourceModels = [
 ]
 
 const gates = () => ({
+  readers: new Array<(age: number) => Promise<readonly SubscriptionQuota[]>>(),
   staged: Promise.withResolvers<void>(),
   finishSetup: Promise.withResolvers<void>(),
   cleaning: Promise.withResolvers<void>(),
   finishCleanup: Promise.withResolvers<void>(),
 })
 
-function fixture(mode: "approved" | "setup-fails" | "project-only") {
+function fixture(mode: "approved" | "setup-fails" | "project-only", fetch?: LayerNodePlatform.Fetch) {
   return Effect.gen(function* () {
     const root = (yield* tmpdirScoped()).path
     const first = path.join(root, "first")
@@ -58,6 +60,7 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
     const overlay = path.join(root, "operator.jsonc")
     const directory = path.join(root, "package")
     const blocker = path.join(root, "blocker")
+    const reader = path.join(root, "reader")
     const entry = path.join(directory, "server.mjs")
     const key = Symbol.for(root)
     const a = gates()
@@ -111,12 +114,22 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
       Effect.promise(() => writeFile(
         overlay,
         JSON.stringify({
-          plugins: [granted ? declaration : { package: directory, integrity: declaration.integrity }, blocker],
+          plugins: [granted ? declaration : { package: directory, integrity: declaration.integrity },
+            ...(fetch ? [{ package: reader, options: { readSubscriptionQuota: granted } }] : []), blocker],
         }),
         { mode: 0o600 },
       ))
     yield* Effect.promise(async () => {
       await Promise.all([mkdir(first), mkdir(second), mkdir(directory), mkdir(blocker)])
+      if (fetch) {
+        await mkdir(reader)
+        await writeFile(path.join(reader, "index.js"), `export default {
+          id: "fixture.reader",
+          setup(ctx) {
+            globalThis[Symbol.for(${JSON.stringify(root)})].get(ctx.location.directory).readers.push(ctx.experimental.subscriptionQuota)
+          },
+        }`)
+      }
       await writeFile(path.join(directory, "package.json"), JSON.stringify({
         name: "fixture-managed-oauth", exports: { ".": "./server.mjs" },
       }))
@@ -138,6 +151,7 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
     })
     if (mode !== "project-only") yield* writeAuthority(true)
     const layer = AppNodeBuilder.build(LayerNode.group([Bus.node, Database.node, EffectFlock.node, LocationServiceMap.node]), [
+      ...(fetch ? [LayerNodePlatform.httpFetch.replace(LayerNodePlatform.fetchLayer(fetch))] : []),
       Global.node.replace(tempGlobalLayer),
       Config.node.replace(Config.configured({ file: overlay, system: false })),
       Watcher.node.replace(Watcher.configured({ enabled: false })),
@@ -162,6 +176,7 @@ function fixture(mode: "approved" | "setup-fails" | "project-only") {
       a,
       b,
       first: held(first),
+      ref: Location.Ref.make({ directory: AbsolutePath.make(first) }),
       second: held(second),
       changeCatalog: Effect.sync(() => { catalog = inventory(otherModel) }),
       writeAuthority,
@@ -181,6 +196,56 @@ const methodAvailable = (integration: Integration.Interface) =>
   integration.get(openai).pipe(Effect.map((entry) => entry?.methods.some((method) => "id" in method && method.id === alias)))
 
 const secret = "synthetic-delegated-access"
+
+for (const change of ["held Location", "reload", "replacement", "removal", "revocation"] as const) {
+  test(`rejects new and late quota reads across ${change}`, () => Effect.gen(function* () {
+    const dispatched = Promise.withResolvers<void>()
+    const pending = Promise.withResolvers<Response>()
+    let sends = 0
+    const scenario = yield* fixture("approved", async (input) => {
+      const url = input instanceof Request ? input.url : String(input)
+      if (url !== "https://chatgpt.com/backend-api/wham/usage") return new Response(null, { status: 403 })
+      sends++
+      dispatched.resolve()
+      return pending.promise
+    })
+    scenario.a.finishSetup.resolve()
+    yield* Effect.gen(function* () {
+      const locations = yield* LocationServiceMap.Service
+      const held = yield* locations.contextEffect(scenario.ref)
+      const plugins = Context.get(held, Plugin.Service)
+      yield* plugins.awaitActivation
+      const read = scenario.a.readers[0]
+      expect(typeof read).toBe("function")
+      yield* Credential.codexAliases.create({
+        integrationID: account, label: account,
+        value: Credential.OAuth.make({
+          type: "oauth", methodID: native, access: secret, refresh: "synthetic-refresh",
+          expires: 0, metadata: { accountID: "fixture-account" },
+        }),
+      })
+      const late = read(0)
+      yield* Effect.promise(() => dispatched.promise)
+      if (change === "held Location") yield* locations.invalidate(scenario.ref)
+      if (change === "revocation") yield* scenario.writeAuthority(false)
+      if (change === "replacement" || change === "removal") {
+        scenario.a.finishCleanup.resolve()
+        yield* plugins.activate(change === "removal" ? [] : [
+          { id: "fixture.reader", revision: "new", effect: () => Effect.void },
+        ])
+      }
+      const release = change === "reload" ? yield* plugins.hold() : Effect.void
+      const during = read(0)
+      pending.resolve(Response.json({ rate_limit: { primary_window: { used_percent: 1, limit_window_seconds: 18000 } } }))
+      expect(yield* Effect.promise(() => during)).toEqual([])
+      yield* release
+      expect(yield* Effect.promise(() => late)).toEqual([])
+      if (change !== "reload") expect(yield* Effect.promise(() => read(0))).toEqual([])
+      expect(sends).toBe(1)
+    }).pipe(Effect.ensuring(scenario.finish), Effect.scoped, Effect.provide(scenario.layer))
+  }))
+}
+
 const endpoint = `${CodexResponses.baseURL}/responses`
 const wire = HttpClientRequest.post(endpoint).pipe(
   HttpClientRequest.bodyUint8Array(new TextEncoder().encode("{}"), "application/json"),

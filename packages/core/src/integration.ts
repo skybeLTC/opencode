@@ -1,6 +1,8 @@
 export * as Integration from "./integration.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
+import { FetchHttpClient } from "effect/http"
 import { EffectFlock } from "@opencode/util/effect-flock"
 import {
   Cause,
@@ -27,6 +29,7 @@ import { State } from "./state.js"
 import { Bus } from "./bus.js"
 import { IntegrationConnection } from "./integration/connection.js"
 import { CodexResponses } from "./integration/codex-responses.js"
+import { CodexQuota } from "./integration/codex-quota.js"
 import { CodexAliasNamespace } from "./integration/codex-alias-namespace.js"
 import { ManagedPolicy } from "./managed-policy.js"
 import { AppProcess } from "@opencode/util/process"
@@ -269,6 +272,8 @@ export interface Interface extends State.Transformable<Editor> {
       readonly recheckCatalog?: Effect.Effect<boolean>
     },
   ) => Effect.Effect<CodexResponses.Binding | undefined, AuthorizationError>
+  /** @internal Bound to one reader activation and this Location, never an HTTP credential resolver. */
+  readonly subscriptionQuota: (reader: CodexQuota.Reader) => Effect.Effect<CodexQuota.Read>
   readonly connection: {
     /** Returns the active connection for one integration. */
     readonly active: (id: ID) => Effect.Effect<IntegrationConnection.Info | undefined>
@@ -396,6 +401,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const credentials = yield* Credential.Service
+    const outbound = yield* FetchHttpClient.Fetch
     const bus = yield* Bus.Service
     const database = yield* Database.Service
     const flock = yield* EffectFlock.Service
@@ -597,9 +603,15 @@ const layer = Layer.effect(
         if (!registration) return yield* aliasAuthorization("OpenAI subscription login is not available")
         const implementation = () => registeredAliasMethod(methodID) === registration ? registration.native : undefined
         const active = () => readAlias(providerID).pipe(Effect.map((row) => row?.id === id ? row : undefined))
-        return yield* bindSelectedCodex(
-          providerID, active, selected, implementation, registration, input.purpose, input.recheckCatalog,
+        const { value, admission } = yield* selectCodex(
+          providerID, active, selected, implementation, registration, input.recheckCatalog,
         )
+        const binding = CodexResponses.bind(
+          value, admission, registration.transport,
+          input.purpose === "session-primary" || input.purpose === "session-review",
+        )
+        if (!binding) return yield* aliasAuthorization("Bound Codex Responses credential is unavailable")
+        return binding
       }
       if (yield* namespace.read(Effect.gen(function* () {
         return (yield* findAlias(providerID)) || (providerID !== input.integrationID && (yield* findAlias(input.integrationID)))
@@ -619,13 +631,12 @@ const layer = Layer.effect(
       return slot === undefined ? undefined : activeAliasMethod(state.get().integrations.get(openai), slot)
     }
 
-    const bindSelectedCodex = Effect.fnUntraced(function* (
+    const selectCodex = Effect.fnUntraced(function* (
       owner: ID,
       active: () => Effect.Effect<Credential.Info | undefined>,
       selected: Credential.Info,
       implementation: (methodID: MethodID) => OAuthImplementation | undefined,
        aliasRegistration: CodexAliasOAuth,
-      purpose: CodexResponses.Purpose,
       recheckCatalog?: Effect.Effect<boolean>,
     ) {
       const initial = selected.value
@@ -677,24 +688,34 @@ const layer = Layer.effect(
         implementation(value.methodID) !== method)
         return yield* unavailable
 
-      const binding = CodexResponses.bind(
-         value,
-         Effect.gen(function* () {
-            if (recheckCatalog && !(yield* recheckCatalog)) return
-            const fence = yield* namespace.dispatchFence
-            const latest = yield* active()
-            if (latest?.id !== selected.id || latest.integrationID !== owner || !Equal.equals(latest.value, value)) return
-            if (!(yield* allowed)) return
-            return yield* Clock.clockWith((clock) => Effect.succeed(() =>
-              fence() && implementation(value.methodID) === method && !Credential.expiring(value, clock.currentTimeMillisUnsafe(), 0),
-            ))
-          }),
-          aliasRegistration.transport,
-          purpose === "session-primary" || purpose === "session-review",
-       )
-      if (!binding) return yield* unavailable
-      return binding
+      const admission = Effect.gen(function* () {
+        if (recheckCatalog && !(yield* recheckCatalog)) return
+        const fence = yield* namespace.dispatchFence
+        const latest = yield* active()
+        if (latest?.id !== selected.id || latest.integrationID !== owner || !Equal.equals(latest.value, value)) return
+        if (!(yield* allowed)) return
+        return yield* Clock.clockWith((clock) => Effect.succeed(() =>
+          fence() && implementation(value.methodID) === method && !Credential.expiring(value, clock.currentTimeMillisUnsafe(), 0),
+        ))
+      })
+      return { value, admission }
     })
+
+    const subscriptionQuota: Interface["subscriptionQuota"] = (reader) =>
+      Effect.sync(() => CodexQuota.make(outbound, reader, namespace.read(aliasList), (owner, id, current) => Effect.gen(function* () {
+        const active = () => readAlias(owner)
+        const selected = yield* active()
+        if (selected?.id !== id || selected.value.type !== "oauth") return
+        const registration = registeredAliasMethod(selected.value.methodID)
+        if (!registration) return
+        const implementation = (method: MethodID) =>
+          current() && registeredAliasMethod(method) === registration ? registration.native : undefined
+        const guard = {
+          current: () => current() && registration.guard.current(),
+          recheck: reader.recheck.pipe(Effect.flatMap((ok) => ok && current() ? registration.guard.recheck : Effect.succeed(false))),
+        }
+        return yield* selectCodex(owner, active, selected, implementation, { ...registration, guard })
+      }).pipe(Effect.orElseSucceed(() => undefined))))
 
     const project = (entry: Entry, connections: IntegrationConnection.Info[]): Info =>
       Info.make({
@@ -1176,6 +1197,7 @@ const layer = Layer.effect(
       list: () => directory().pipe(Effect.map((value) => value.entries)),
       directory,
       codexResponses: bindCodexResponses,
+      subscriptionQuota,
       connection: {
         active: Effect.fn("Integration.connection.active")((id) => namespace.read(Effect.gen(function* () {
           const alias = yield* findAlias(id)
@@ -1381,5 +1403,5 @@ const answerError = (form: ReadonlyArray<Form.Field> | undefined, answer: Form.A
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Credential.node, Database.node, Bus.node, AppProcess.node, EffectFlock.node, CodexAliasNamespace.node],
+  deps: [Credential.node, Database.node, Bus.node, AppProcess.node, EffectFlock.node, CodexAliasNamespace.node, LayerNodePlatform.httpFetch],
 })

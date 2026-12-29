@@ -139,3 +139,11 @@
 Core 可單獨使用。另有套件時，依套件 README 與 `COMPATIBILITY.md` 取得精確配對，核對 `package.json` 的 server export 及實際入口。用標準 `plugins` 宣告套件**目錄**；`./`、`../` 相對於宣告所在的設定檔目錄，不是啟動目錄。搬移設定檔會改變解析結果，不應複製到另一個位置充當同一份設定。
 
 需要委派原生 OAuth 時，只有服務實際選用的可信 `OPENCODE_CONFIG` 內的字面 `plugins` 宣告能授權。`integrity` 固定已驗證的本機 server-only `.mjs` 入口 bytes，`authorizeOAuth` 列出允許的原生方法；前者不等於後者。專案、inline 或 remote 設定不能代替可信來源。從預定 Location 核對 plugin 已啟用，再核對實際可用方法；兩者分開判斷。錯誤 pin、授權不符或實例退役時，不以舊實例或其他帳號替代。不得假設同程序 plugin 是安全沙箱。
+
+### 受管理訂閱的唯讀額度
+
+一般 `connection.resolve()` 不得交出別名憑證。內建 `UsageLimits` 查的是 OpenCode Console，模型回應也不提供原始標頭；共用檔無法在讀取時確認目前 Location、登入和授權。因此由宿主提供 `ctx.experimental.subscriptionQuota(maxAgeMs)`，只對固定的用量端點送出 GET，不接受呼叫端指定網址、標頭或帳號。宿主沿用原生登入刷新及政策檢查，送出前和回傳前都核對綁定。結果限 Provider ID、檢查時間、數值視窗與可用狀態。`maxAgeMs` 是可重用觀測值的毫秒數，`0` 要求更新；同一登入可合併並行查詢。
+
+只對已審查且受本機權限保護的套件目錄，在可信 `OPENCODE_CONFIG` 的該筆 `plugins` 物件明列 `"options": { "readSubscriptionQuota": true }`。此宣告信任本機套件路徑，**不固定程式碼內容**，不得與 `integrity` 或 `authorizeOAuth` 混用。未獲此權限不提供查詢函式；沒有有效的 OAuth 委派就沒有可用額度。撤權後應在各 Location 停止顯示舊數值，不應改讀其他登入。套件版本與實測範圍見各自的 `COMPATIBILITY.md`。
+
+每次查詢沿用 `activationSnapshot` 的准入條件與世代，並比對實際 activation。Location 已退出路由、外掛切換未完成、同 ID 已換實例或授權已撤銷時，舊讀取端不能送出請求或交付額度。未替換的實例在切換完成後可重新查詢，不重用舊世代的觀測值。

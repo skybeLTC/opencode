@@ -18,6 +18,7 @@ import { Environment } from "../environment/index.js"
 import { Flag } from "../flag.js"
 import { Bus } from "../bus.js"
 import { Integration } from "../integration.js"
+import type { CodexQuota } from "../integration/codex-quota.js"
 import { codexAliasPolicy } from "../integration/alias-policy.js"
 import { IntegrationConnection } from "../integration/connection.js"
 import { KV } from "../kv.js"
@@ -62,6 +63,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
   plugin: Pick<Interface, "list">,
   pluginID: string,
   oauth?: { readonly controller: ReturnType<typeof PluginManagedOAuth.make>; readonly target: string },
+  quota?: CodexQuota.Reader & { readonly target: string },
 ) {
   const app = yield* App.Service
   const agents = yield* Agent.Service
@@ -74,6 +76,12 @@ export const make = Effect.fn("PluginHost.make")(function* (
   const bus = yield* Bus.Service
   const integration = yield* Integration.Service
   const config = yield* Config.Service
+  const subscriptionQuota = quota && integration.subscriptionQuota({
+    generation: quota.generation,
+    recheck: quota.recheck.pipe(Effect.flatMap((valid) =>
+      valid ? codexAliasPolicy(config, quota.target).pluginAllowed : Effect.succeed(false),
+    )),
+  })
   const flags = yield* Flag.Service
   const modelsDev = yield* ModelsDev.Service
   const kv = yield* KV.Service
@@ -301,6 +309,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
       }) as Plugin.Context["event"]["subscribe"],
     },
     experimental: {
+      ...(subscriptionQuota && { subscriptionQuota: yield* subscriptionQuota }),
       registerManagedOAuth: (input) => oauth
         ? oauth.controller.stage(input, (declaration, guard) => {
             const policy = codexAliasPolicy(config, oauth.target)

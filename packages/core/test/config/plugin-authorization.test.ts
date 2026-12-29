@@ -25,6 +25,23 @@ const entry = new ConfigPlugin.Entry({
 })
 const document = (plugins: readonly unknown[]) => JSON.stringify({ plugins })
 
+const reader = new ConfigPlugin.Entry({ package: "./reader", options: { readSubscriptionQuota: true } })
+
+test("a literal quota reader is neither a method delegation nor an interchangeable declaration", () => {
+  const literal = ConfigPluginAuthorization.literal(document([reader, entry]))
+  expect(ConfigPluginAuthorization.quota(literal, reader)).toBe(true)
+  expect(ConfigPluginAuthorization.methods(literal, reader)).toBeUndefined()
+  expect(ConfigPluginAuthorization.quota(literal, entry)).toBe(false)
+  for (const content of [
+    document([reader, reader]),
+    document([{ ...reader, package: "{env:READER}" }]),
+    document([{ ...reader, authorizeOAuth }]),
+    document([{ ...reader, options: { readSubscriptionQuota: false } }]),
+  ]) {
+    expect(ConfigPluginAuthorization.quota(ConfigPluginAuthorization.literal(content), reader)).toBe(false)
+  }
+})
+
 test("matches only the literal pinned declaration in the selected document", () => {
   const literal = ConfigPluginAuthorization.literal(document([entry]))
   expect(ConfigPluginAuthorization.methods(literal, entry)).toEqual(authorizeOAuth)
@@ -93,6 +110,20 @@ test.skipIf(process.platform !== "linux")("retains host provenance only for the 
           await writeFile(path.join(project, "opencode.jsonc"), document([{ ...entry, package: "../fixture" }]))
         })
         expect(yield* projection({ file: explicit })).toEqual([[selected, undefined]])
+
+        const readers = document([reader])
+        yield* Effect.promise(async () => {
+          await writeFile(explicit, readers)
+          await writeFile(path.join(project, "opencode.jsonc"), readers)
+        })
+        const authorized = operations({ file: explicit, content: readers }).pipe(
+          Effect.map((entries) => entries.flatMap((item) =>
+            item.type === "add" && item.quotaAuthorization ? [[item.target, item.authorization]] : [],
+          )),
+        )
+        expect(yield* authorized).toEqual([[path.join(root, "reader"), undefined]])
+        yield* Effect.promise(() => chmod(explicit, 0o664))
+        expect(yield* authorized).toEqual([])
       }),
     ),
   ),
