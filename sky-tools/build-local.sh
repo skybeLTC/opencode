@@ -37,15 +37,15 @@ if [[ -n "$source_status" ]]; then
     dirty=true
 fi
 
-outdir="$repo_root/packages/cli/.cache/sky-local"
-# The native build clears --outdir; do not follow a redirected build directory.
+outdir="$repo_root/packages/cli/dist"
+# The native build clears its default dist directory. Reject redirected paths.
 [[ "$(realpath -m -- "$outdir")" == "$outdir" ]] || die "refusing a redirected build output path: $outdir"
 printf 'Building %s (%s) with Bun %s\n' "$version" "$commit" "$actual_bun"
 (
     cd packages/cli
     env -u OPENCODE_TARGET -u OPENCODE_MODELS_SNAPSHOT -u OPENCODE_PTY_BIN -u BUN_COMPILE_RELEASE \
         OPENCODE_VERSION="$version" OPENCODE_CHANNEL="$channel" \
-        "$bun_path" --no-install run script/build.ts --single --skip-install "--outdir=$outdir"
+        "$bun_path" --no-install run script/build.ts --single --skip-install
 )
 
 "$bun_path" --no-install run packages/schema/script/config-schema.ts "$outdir/config.json"

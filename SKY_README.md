@@ -28,7 +28,9 @@
 
 ### Bun 含 Web UI 與配對 schema
 
-`./sky-tools/build-local.sh` 要求本機分支為 `sky/vX.Y.Z`、對應 tag 存在且為祖先、Bun 版本精確相符。支援 Linux x64／arm64（含相符的 WSL）；不接受 detached HEAD。從已確認的 checkout 執行：
+`./sky-tools/build-local.sh` 要求本機分支為 `sky/vX.Y.Z`、對應 tag 存在且為祖先、Bun 版本精確相符。支援 Linux x64／arm64（含相符的 WSL）。不接受 detached HEAD。
+
+建置沿用 upstream 預設的 `packages/cli/dist/`。原生腳本會先清空該目錄，包含既有的 binary 和 schema。若有仍需保留的成品，請改用另一份乾淨的 checkout。不要把 `dist/` 連到已安裝的版本目錄。確認輸出目錄可替換後，從 repo 根目錄執行下列指令。
 
 ```bash
 (
@@ -41,7 +43,7 @@
   unset OPENCODE_RELEASE_NOTES OPENCODE_APP_ARCHIVE
   export OPENCODE_DISABLE_AUTOUPDATE=true
   ./sky-tools/build-local.sh
-  cd packages/cli/.cache/sky-local
+  cd packages/cli/dist
   sha256sum -c SHA256SUMS
   grep -Fx "source_commit=$RELEASE_COMMIT" BUILD-INFO
   grep -Fx 'source_dirty=false' BUILD-INFO
@@ -50,7 +52,7 @@
 
 腳本呼叫 V2 的 `packages/cli/script/build.ts --single --skip-install`（含 Web UI），保留已取得的 frozen dependencies，使用 `X.Y.Z-sky.<short HEAD>` 與 channel `latest`。`latest` 保留 upstream stable 的 feature flag 預設值；未提交的 tracked／非忽略 untracked 變更會加 `.dirty`，這種驗證產物不能只靠 `HEAD` 重建。
 
-成功時輸出至 `packages/cli/.cache/sky-local/`。每次 build 會替換此目錄；要保留舊產物，請在建置前保存其獨立副本。核對這些輸出再使用：
+建置成功後，在同一個輸出目錄核對下列成品。安裝和回退都保留同次建置的兩份 schema、`BUILD-INFO` 和 `SHA256SUMS`，並核對設定檔引用的 schema 與選用的版本一致。
 
 | 產物 | 判定方式 |
 | --- | --- |
@@ -129,7 +131,7 @@
 
 1. **選定成品。** 依上方流程從乾淨來源建置，驗實際要用的 binary，不以同版另一種成品代替。在獨立環境驗版號、服務啟停及所需 plugin。記錄舊入口的實際目標、成品雜湊、設定及配對版本；先確認 DB 相容性與可回退性。
 2. **確認使用者與服務。** 在服務外的終端操作，暫停自動啟動來源，確認用戶端、進行中工作與待恢復工作。核對服務登記、PID 與起始時間、實際執行檔、loopback listener、DB 檔案及開啟它的程序。無法辨識時停止；不能只靠 port 空閒判定 DB 可用。既有服務須先安全停止，再確認沒有其他使用者或 DB 占用。
-3. **安放與設定。** 保留 `~/.local/share/opencode/` 下現有資料與登入。在其 `versions/` 下建立新的獨立版本目錄，名稱區分 runtime、Web UI 與版本；複製已驗證的 target 目錄，保留執行權並重新核對 binary 雜湊。不覆蓋舊成品、不複製或重建 DB。沿用 `~/.config/opencode/opencode.jsonc` 與既有 `OPENCODE_CONFIG` 所選的額外設定檔，核對下節的相對路徑和授權。
+3. **安放與設定。** 保留 `~/.local/share/opencode/` 下現有資料與登入。在其 `versions/` 下建立新的獨立版本目錄，名稱區分 runtime、Web UI 與版本；使用上述 Bun helper 時，將 target 目錄、兩份 schema、`BUILD-INFO` 和 `SHA256SUMS` 一起複製到新版本目錄，在目的地執行 `sha256sum -c SHA256SUMS`。其他建置方式依各自的產物紀錄驗證。保留 binary 的執行權，核對雜湊。不覆蓋舊成品、不複製或重建 DB。沿用 `~/.config/opencode/opencode.jsonc` 與既有 `OPENCODE_CONFIG` 所選的額外設定檔，核對下節的相對路徑和授權。
 4. **服務設定。** `~/.config/opencode/service.json` 是原生管理的 `0600` 本機實體檔，不手寫、不提交、不做檔案 symlink。`~/.local/state/opencode/service.json` 是執行時登記，不是設定副本。保留原本的本機 port；新環境需要指定 port 時，才透過已核准的 binary 執行 `service set port <port>`（`<port>` 代入核准值）。`service set`、`service unset env <key>` 可能先停止服務，僅在確認歸屬及停服安全後，逐鍵處理已辨識的過時設定。不要為載入 plugin 另存環境變數；不要輸出服務密碼或完整設定。
 5. **切換及驗收。** 僅在日常入口不存在或已確認為預期 symlink 時，於 `~/.local/bin/` 同目錄建立暫時 symlink 並原子改名，使 `~/.local/bin/opencode` 直接指向新 binary，不經 launcher。核對 `command -v opencode`、`readlink -f`、版本、雜湊。由預定環境執行 `opencode service start`，以 `opencode service status` 配合程序、登記、listener、DB 與有效設定重新核對。再驗用戶端重用同一服務、Session 歷史和所需功能。服務不會因另一個用戶端改了環境就自動改用另一份設定。
 6. **異常時停止。** 不反覆啟動、不刪登記、不猜測 DB。回退須另有授權，先認對並停止新服務，確認 DB 無人使用且與舊版相容，再還原先前記錄的成品入口、設定與 plugin 配對，重做同一組檢查。若 schema 或版本相容性不明，先保留現場，不用舊程式開啟或以備份覆蓋現有 DB。
